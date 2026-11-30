@@ -56,6 +56,13 @@ int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
 int srgnvdec_stream_start(struct srgnvdec_stream *stream,
 			  const struct srgnvdec_stream_config *config);
 void srgnvdec_stream_close(struct srgnvdec_stream *stream);
+#if SRGNVDEC_HAVE_H265
+/* hvcC 配置一次，每次提交一幅完整的长度前缀 AU，时间由实时源控制。 */
+int srgnvdec_stream_open_hevc_live(struct srgnvdec_stream **out,
+				   const uint8_t *hvcc, unsigned int size);
+int srgnvdec_stream_decode_hevc_au(struct srgnvdec_stream *stream,
+				   const uint8_t *au, unsigned int size);
+#endif
 
 const struct srgnvdec_stream_info *
 srgnvdec_stream_get_info(const struct srgnvdec_stream *stream);

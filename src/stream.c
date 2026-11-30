@@ -29,6 +29,7 @@ struct srgnvdec_stream {
 #endif
 	struct vdec_ctx vdec;
 	bool decoder_open;
+	bool live;
 	/* 交给显示路径、尚未回流的解码槽位。reset 时这些槽位必须继续占位。
 	 * PP 开启时 lock/unlock 在 frame_acquire 里背靠背调用(旋转是同步的,
 	 * 解码槽位当场归还),掩码自然恒为 0,不必为两条路径分叉。 */
@@ -117,14 +118,14 @@ static int stream_open_h264(struct srgnvdec_stream *s)
 }
 
 #if SRGNVDEC_HAVE_H265
-static int stream_open_h265(struct srgnvdec_stream *s)
+static int stream_open_h265(struct srgnvdec_stream *s, const uint8_t *hvcc,
+			    unsigned int size)
 {
 	const struct hevc_sps *sps = NULL;
 	unsigned int i;
 
 	hevc_parser_init(&s->hevc_parser);
-	if (hevc_parser_parse_hvcc(&s->hevc_parser, s->demux.extradata,
-				   s->demux.extradata_size) < 0) {
+	if (hevc_parser_parse_hvcc(&s->hevc_parser, hvcc, size) < 0) {
 		fprintf(stderr, "srgnvdec: invalid hvcC\n");
 		return -1;
 	}
@@ -155,6 +156,26 @@ static int stream_open_h265(struct srgnvdec_stream *s)
 		s->info.capture_floor = 5;
 	return 0;
 }
+
+int srgnvdec_stream_open_hevc_live(struct srgnvdec_stream **out,
+				   const uint8_t *hvcc, unsigned int size)
+{
+	if (!out || !hvcc || size < 23)
+		return -1;
+	*out = calloc(1, sizeof(**out));
+	if (!*out)
+		return -1;
+	struct srgnvdec_stream *s = *out;
+	s->demux.fd = -1;
+	s->demux.nal_length_size = (hvcc[21] & 3) + 1;
+	s->live = true;
+	if (stream_open_h265(s, hvcc, size) < 0) {
+		free(s);
+		*out = NULL;
+		return -1;
+	}
+	return 0;
+}
 #endif
 
 int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
@@ -179,7 +200,7 @@ int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
 		rc = stream_open_h264(s);
 #if SRGNVDEC_HAVE_H265
 	else if (s->demux.codec == MP4_CODEC_H265)
-		rc = stream_open_h265(s);
+		rc = stream_open_h265(s, s->demux.extradata, s->demux.extradata_size);
 #endif
 	else
 		fprintf(stderr, "srgnvdec: unsupported codec%s\n",
@@ -383,6 +404,8 @@ static int wait_for_slot(srgnvdec_stream_wait_fn wait_fn, void *wait_arg)
 
 static void frame_timing(struct srgnvdec_stream *s, int slot)
 {
+	if (s->live)
+		return;
 	const struct mp4_sample *sample = &s->demux.samples[s->decoding_sample];
 	int64_t end = sample->pts_us + sample->presentation_duration_us;
 	int64_t pts = sample->pts_us;
@@ -526,6 +549,14 @@ static int decode_h265(struct srgnvdec_stream *s, const uint8_t *au,
 	hevc_dpb_end_frame(&s->hevc_dpb, &hdr);
 	frame_timing(s, slot);
 	return SRGNVDEC_STREAM_OK;
+}
+
+int srgnvdec_stream_decode_hevc_au(struct srgnvdec_stream *s,
+				   const uint8_t *au, unsigned int size)
+{
+	if (!s || !s->live || !s->decoder_open || !au || !size)
+		return SRGNVDEC_STREAM_ERROR;
+	return decode_h265(s, au, size, NULL, NULL);
 }
 #endif
 
