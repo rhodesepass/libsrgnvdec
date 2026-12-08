@@ -1,0 +1,17 @@
+# prefix 从 .pc 自身位置反推，而不是固化配置期的 CMAKE_INSTALL_PREFIX ——
+# 后者在 `cmake --install --prefix <别处>` 或 buildroot 的 staging/target 双份
+# 安装下会指错地方。假设本文件装在 <prefix>/<libdir>/pkgconfig/。
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: srgnvdec
+Description: Allwinner cedrus stateless H.264/H.265 decode stack (demux + AU + parser + DPB + V4L2)
+Version: @PROJECT_VERSION@
+# -D 不是可选项：头文件里的 uapi 分支没有默认值，缺了会 #error。CMake 那条路
+# 由 target 的 PUBLIC 定义带同样的值。
+Cflags: -I${includedir} -DSRGNVDEC_UAPI_PRESTABLE=@SRGNVDEC_UAPI_PRESTABLE@ -DSRGNVDEC_HAVE_MP4=@SRGNVDEC_HAVE_MP4@ -DSRGNVDEC_HAVE_PP=@SRGNVDEC_HAVE_PP@ -DSRGNVDEC_HAVE_H265=@SRGNVDEC_HAVE_H265@ -DSRGNVDEC_HAVE_AAC=@SRGNVDEC_HAVE_AAC@
+Libs: -L${libdir} -lsrgnvdec
+Requires.private: @SRGNVDEC_PC_REQUIRES@
+Libs.private: @SRGNVDEC_PC_LIBS@

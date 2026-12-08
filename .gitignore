@@ -1,0 +1,5 @@
+build*/
+compile_commands.json
+fuzz/corpus_*/
+fuzz/findings/
+.cache
