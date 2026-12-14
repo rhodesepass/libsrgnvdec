@@ -100,4 +100,27 @@ with tempfile.TemporaryDirectory(prefix="srgnvdec-demux-") as tmp:
         result = subprocess.run([str(binary), "video", str(path)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert result.returncode == 1, (tag, result.returncode, result.stderr)
-    print("PASS: CFR/VFR B-frame and AAC timestamps match ffprobe; presentation intervals/edit ends verified; malformed tables rejected")
+    small = tmp / "dump-small"
+    run("cc", "-DMP4_TRACK_BUDGET=1024", "-I" + str(ROOT / "include/srgnvdec"),
+        ROOT / "src/mp4_demux.c", ROOT / "tests/demux_dump.c", "-o", small)
+    for track in ("video", "audio"):
+        result = subprocess.run([small, track, tmp / "cfr.mp4"], capture_output=True)
+        assert result.returncode == 3, (track, result)
+
+    pos = original.index(b"stco") + 12
+    metadata_chunk = bytearray(original)
+    metadata_chunk[pos:pos + 4] = (8).to_bytes(4, "big")
+    for damaged in (metadata_chunk, original[:-1], original + b"\x00",
+                    original.replace(b"mdat", b"free", 1)):
+        path = tmp / "invalid-layout.mp4"
+        path.write_bytes(damaged)
+        assert subprocess.run([binary, "video", path], capture_output=True).returncode == 1
+
+    # An extra empty media extent can precede a track whose bytes are in the second extent.
+    pos = original.index(b"free")
+    assert original[pos - 4:pos] == (8).to_bytes(4, "big")
+    path = tmp / "two-mdats.mp4"
+    path.write_bytes(original[:pos] + b"mdat" + original[pos + 4:])
+    for track in ("video", "audio"):
+        assert run(binary, track, path) == run(binary, track, tmp / "cfr.mp4")
+    print("PASS: timestamps, edit intervals, media extents, malformed tables and track memory budgets")

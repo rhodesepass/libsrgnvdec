@@ -70,6 +70,7 @@ enum {
 	HEVC_SLICE_I = 2,
 };
 
+#define HEVC_MAX_VPS_COUNT		16
 #define HEVC_MAX_SPS_COUNT		16
 #define HEVC_MAX_PPS_COUNT		64
 #define HEVC_MAX_ST_RPS			65	/* SPS 里最多 64 组 + slice 现写的那组 */
@@ -247,6 +248,7 @@ struct hevc_slice_hdr {
 
 	/* POC */
 	uint16_t	pic_order_cnt_lsb;
+	uint16_t	poc_lsb_mask;
 	int32_t		poc;		/* PicOrderCntVal，由 hevc_compute_poc 填 */
 
 	/* 短期 RPS：要么用 SPS 里第 idx 组，要么 slice 里现写(存进 rps) */
@@ -326,9 +328,11 @@ struct hevc_parser {
 	int32_t		prev_tid0_poc_lsb;
 	int32_t		prev_tid0_poc_msb;
 	bool		poc_seeded;
+	uint8_t		vps_sub_layers[HEVC_MAX_VPS_COUNT]; /* 0 表示尚未登记 */
 };
 
 void hevc_parser_init(struct hevc_parser *p);
+bool hevc_parser_has_vps(const struct hevc_parser *p, const struct hevc_sps *sps);
 
 /*
  * 丢掉跨帧的 POC 状态，保留已登记的 VPS/SPS/PPS。给 seek 用：hvcC 带来的参数集
@@ -344,6 +348,15 @@ void hevc_parser_reset_poc(struct hevc_parser *p);
 int hevc_parser_parse_hvcc(struct hevc_parser *p, const uint8_t *data,
 			   unsigned int size);
 
+static inline int hevc_check_nal_header(const struct nalu *n)
+{
+	if (n->size < 2 || (n->data[0] & 0x80) || !(n->data[1] & 7))
+		return -1;
+	if ((n->data[0] & 1) || (n->data[1] & 0xf8))
+		return SRGNVDEC_PARSE_UNSUPPORTED;
+	return 0;
+}
+
 /* 解析一个 VPS/SPS/PPS NAL(带 2 字节 NAL 头)。返回 0 成功。 */
 int hevc_parser_parse_param_nal(struct hevc_parser *p, const struct nalu *n);
 
@@ -355,7 +368,7 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
  * 算 PicOrderCntVal 并更新解析器的 POC 状态。必须按解码序对每个 VCL NAL 调用
  * 一次(且只调一次)，就在 parse_slice 之后。
  */
-void hevc_parser_compute_poc(struct hevc_parser *p, struct hevc_slice_hdr *h);
+int hevc_parser_compute_poc(struct hevc_parser *p, struct hevc_slice_hdr *h);
 
 const struct hevc_sps *hevc_parser_get_sps(const struct hevc_parser *p, int id);
 const struct hevc_pps *hevc_parser_get_pps(const struct hevc_parser *p, int id);

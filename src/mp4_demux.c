@@ -22,6 +22,9 @@
  * limit afterwards; these are just the "don't OOM the box" ceilings. */
 #define MP4_MAX_SAMPLE_SIZE   (4u * 1024 * 1024)
 #define MP4_MAX_EXTRADATA     (64u * 1024)
+#ifndef MP4_TRACK_BUDGET
+#define MP4_TRACK_BUDGET      (4u * 1024 * 1024)
+#endif
 
 static uint32_t rd_u16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
 static uint32_t rd_u32(const uint8_t *p)
@@ -93,6 +96,108 @@ static bool find_box(const uint8_t *data, uint64_t size, uint32_t type,
 		if (t == type)
 			return true;
 	return false;
+}
+
+static bool boxes_complete(const uint8_t *data, uint64_t size)
+{
+	struct box_iter it;
+	const uint8_t *payload;
+	uint64_t len;
+	uint32_t type;
+	box_iter_init(&it, data, size);
+	while (it.p != it.end)
+		if (!box_next(&it, &type, &payload, &len))
+			return false;
+	return true;
+}
+
+struct mdat_extent {
+	uint64_t start, end;
+};
+
+struct media_layout {
+	struct mdat_extent *ranges;
+	size_t count;
+	size_t budget;
+};
+
+static size_t track_budget(void)
+{
+	size_t budget = MP4_TRACK_BUDGET;
+#ifdef __linux__
+	/* R0.5 用 IOMMU，解封装的堆、UI 和稍后的解码 DMA 共用普通页。 */
+	FILE *file = fopen("/proc/meminfo", "r");
+	if (file) {
+		char line[128];
+		unsigned long long kb;
+		while (fgets(line, sizeof(line), file)) {
+			if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+				const unsigned reserve_kb = 4096;
+				if (kb < reserve_kb + (budget + 1023) / 1024)
+					budget = kb > reserve_kb ? (kb - reserve_kb) * 1024 : 0;
+				break;
+			}
+		}
+		fclose(file);
+	}
+#endif
+	return budget;
+}
+
+static int read_layout(const struct mp4_demux *m, struct media_layout *layout,
+		       const uint8_t **moov, uint64_t *moov_sz)
+{
+	struct box_iter it;
+	const uint8_t *p;
+	uint64_t size;
+	uint32_t type;
+	box_iter_init(&it, m->map, m->map_size);
+	while (it.p != it.end) {
+		if (!box_next(&it, &type, &p, &size))
+			return MP4_ERR_FORMAT;
+		if (type == FOURCC('m','o','o','v')) {
+			if (*moov || !boxes_complete(p, size))
+				return MP4_ERR_FORMAT;
+			*moov = p;
+			*moov_sz = size;
+		} else if (type == FOURCC('m','d','a','t')) {
+			layout->count++;
+		}
+	}
+	if (!*moov || !layout->count)
+		return MP4_ERR_FORMAT;
+	if (layout->count > layout->budget / sizeof(*layout->ranges))
+		return MP4_ERR_LIMIT;
+	layout->ranges = calloc(layout->count, sizeof(*layout->ranges));
+	if (!layout->ranges)
+		return MP4_ERR_LIMIT;
+	size_t i = 0;
+	box_iter_init(&it, m->map, m->map_size);
+	while (box_next(&it, &type, &p, &size)) {
+		if (type == FOURCC('m','d','a','t')) {
+			if (i >= layout->count)
+				return MP4_ERR_FORMAT;
+			layout->ranges[i].start = (uint64_t)(p - m->map);
+			layout->ranges[i++].end = (uint64_t)(it.p - m->map);
+		}
+	}
+	return i == layout->count && it.p == it.end ? MP4_OK : MP4_ERR_FORMAT;
+}
+
+static uint64_t mdat_end(const struct media_layout *layout, uint64_t off)
+{
+	size_t lo = 0, hi = layout->count;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		const struct mdat_extent *r = &layout->ranges[mid];
+		if (off < r->start)
+			hi = mid;
+		else if (off >= r->end)
+			lo = mid + 1;
+		else
+			return r->end;
+	}
+	return 0;
 }
 
 static int descriptor(const uint8_t **p, const uint8_t *end,
@@ -230,6 +335,8 @@ static int parse_stsd(struct mp4_demux *m, const uint8_t *data, uint64_t size)
 			return -1;
 		children = entry + 8 + 78;
 		children_size = entry_size - (8 + 78);
+		if (!boxes_complete(children, children_size))
+			return -1;
 
 		uint32_t cfg_type = (m->codec == MP4_CODEC_H264) ?
 			FOURCC('a', 'v', 'c', 'C') : FOURCC('h', 'v', 'c', 'C');
@@ -256,12 +363,12 @@ static int parse_stsd(struct mp4_demux *m, const uint8_t *data, uint64_t size)
 		m->nal_length_size = (cfg[21] & 0x3) + 1;
 	}
 
-	return 0;
+	return cfg[0] == 1 && m->nal_length_size != 3 ? 0 : -1;
 }
 
 /* Build the sample list from stsz/stsc/stco(co64). */
 static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
-			 uint64_t stbl_size)
+			 uint64_t stbl_size, const struct media_layout *layout)
 {
 	const uint8_t *stsz, *stsc, *stco, *co64, *stss;
 	uint64_t stsz_sz, stsc_sz, stco_sz, co64_sz, stss_sz;
@@ -308,7 +415,7 @@ static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
 	}
 
 	chunk_count = (stco_sz >= 8) ? rd_u32(stco + 4) : 0;
-	if (chunk_count == 0)
+	if (chunk_count == 0 || chunk_count > sample_count)
 		return -1;
 	/* chunk_count 同为可控 32 位字段。build_samples 的 stsc 遍历会跑满
 	 * chunk_count 次(spc==0 的块 sample_idx 不前进), 不封顶就是 40 亿次死循环。
@@ -316,9 +423,15 @@ static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
 	if (chunk_count > (stco_sz - 8) / (is_co64 ? 8 : 4))
 		return -1;
 
+	/* 时间戳排序可能另需一份指针数组。采样缓冲在排序结束后才分配。 */
+	uint64_t index_bytes = (uint64_t)sample_count * sizeof(*m->samples);
+	uint64_t directory_bytes = layout->count * sizeof(*layout->ranges);
+	uint64_t sort_bytes = (uint64_t)sample_count * 2 * sizeof(m->samples);
+	if (directory_bytes + index_bytes + sort_bytes > layout->budget)
+		return MP4_ERR_LIMIT;
 	m->samples = calloc(sample_count, sizeof(*m->samples));
 	if (!m->samples)
-		return -1;
+		return MP4_ERR_LIMIT;
 	m->samples_count = sample_count;
 
 	/* Per-sample sizes. */
@@ -332,20 +445,27 @@ static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
 			m->samples[s].size = rd_u32(e);
 		}
 		m->samples[s].sync = true; /* default: all sync unless stss */
+		if (!m->samples[s].size)
+			goto fail;
 		if (m->samples[s].size > m->max_sample_size)
 			m->max_sample_size = m->samples[s].size;
 	}
+	if (m->max_sample_size > MP4_MAX_SAMPLE_SIZE ||
+	    index_bytes + directory_bytes + m->max_sample_size +
+	    m->extradata_size > layout->budget)
+		return MP4_ERR_LIMIT;
 
 	/* Walk stsc to know samples-per-chunk, then assign offsets. */
 	{
 		uint32_t stsc_entries = (stsc_sz >= 8) ? rd_u32(stsc + 4) : 0;
-		const uint8_t *e = stsc + 8;
+		const uint8_t *e;
 		uint32_t sample_idx = 0;
 		uint32_t ci;
 		uint32_t active = 0;
 
 		if (stsc_entries == 0 || stsc_entries > (stsc_sz - 8) / 12)
 			goto fail;
+		e = stsc + 8;
 		for (i = 0; i < stsc_entries; i++) {
 			const uint8_t *v = e + (uint64_t)i * 12;
 			if ((!i && rd_u32(v) != 1) || rd_u32(v) > chunk_count ||
@@ -375,8 +495,9 @@ static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
 			else
 				off = rd_u32(stco + 8 + (uint64_t)ci * 4);
 
-			for (k = 0; k < spc && sample_idx < sample_count; k++) {
-				if (off > m->map_size || m->samples[sample_idx].size > m->map_size - off)
+			uint64_t end = mdat_end(layout, off);
+			for (k = 0; k < spc; k++) {
+				if (off >= end || m->samples[sample_idx].size > end - off)
 					goto fail;
 				m->samples[sample_idx].offset = off;
 				off += m->samples[sample_idx].size;
@@ -404,7 +525,7 @@ static int build_samples(struct mp4_demux *m, const uint8_t *stbl,
 			if (e + 4 > stss + stss_sz)
 				break;
 			idx = rd_u32(e);
-			if (idx < 1 || idx > m->samples_count)
+			if (idx < 1 || idx > m->samples_count || (i && idx <= rd_u32(e - 4)))
 				goto fail;
 			m->samples[idx - 1].sync = true;
 		}
@@ -431,6 +552,27 @@ static int compare_pts(const void *left, const void *right)
 	const struct mp4_sample *a = *(struct mp4_sample *const *)left;
 	const struct mp4_sample *b = *(struct mp4_sample *const *)right;
 	return (a->pts_us > b->pts_us) - (a->pts_us < b->pts_us);
+}
+
+unsigned int mp4_startup_ordered_prefix(const struct mp4_demux *m)
+{
+	if (!m || !m->samples_count || !m->samples || !m->samples[0].sync ||
+	    m->samples[0].pts_us != m->presentation_start_us)
+		return 0;
+
+	unsigned int prefix = m->samples_count;
+	int64_t earliest_later = m->samples[prefix - 1].pts_us;
+	/* A distant B frame or duplicate PTS can invalidate an earlier sample
+	 * even when its immediate successor has a larger timestamp. */
+	for (unsigned int i = m->samples_count; i-- > 0;) {
+		const struct mp4_sample *sample = &m->samples[i];
+		if (!sample->presentation_duration_us || (i && sample->sync) ||
+		    (i < m->samples_count - 1 && sample->pts_us >= earliest_later))
+			prefix = i;
+		if (sample->pts_us < earliest_later)
+			earliest_later = sample->pts_us;
+	}
+	return prefix;
 }
 
 static int build_presentation_timing(struct mp4_demux *m, int64_t start_us)
@@ -518,8 +660,10 @@ static int build_timing(struct mp4_demux *m, const uint8_t *stbl,
 		if (index != m->samples_count)
 			return -1;
 	}
-	if (find_box(trak, trak_size, FOURCC('e','d','t','s'), &edts, &edts_size) &&
-	    find_box(edts, edts_size, FOURCC('e','l','s','t'), &elst, &elst_size)) {
+	bool has_edits = find_box(trak, trak_size, FOURCC('e','d','t','s'), &edts, &edts_size);
+	if (has_edits && !boxes_complete(edts, edts_size))
+		return -1;
+	if (has_edits && find_box(edts, edts_size, FOURCC('e','l','s','t'), &elst, &elst_size)) {
 		if (!movie_scale || elst_size < 8 || elst[0] > 1)
 			return -1;
 		n = rd_u32(elst + 4);
@@ -569,13 +713,17 @@ unsupported_edit:
 }
 
 static int parse_trak(struct mp4_demux *m, const uint8_t *trak, uint64_t size,
-		      bool audio, uint32_t movie_scale)
+		      bool audio, uint32_t movie_scale, const struct media_layout *layout)
 {
 	const uint8_t *mdia, *hdlr, *minf, *stbl, *stsd, *tkhd;
 	uint64_t mdia_sz, hdlr_sz, minf_sz, stbl_sz, stsd_sz, tkhd_sz;
 
+	if (!boxes_complete(trak, size))
+		return MP4_ERR_FORMAT;
 	if (!find_box(trak, size, FOURCC('m', 'd', 'i', 'a'), &mdia, &mdia_sz))
 		return MP4_ERR_NO_TRACK;
+	if (!boxes_complete(mdia, mdia_sz))
+		return MP4_ERR_FORMAT;
 	if (!find_box(mdia, mdia_sz, FOURCC('h', 'd', 'l', 'r'), &hdlr, &hdlr_sz))
 		return MP4_ERR_NO_TRACK;
 	/* hdlr: version/flags(4) pre_defined(4) handler_type(4) */
@@ -585,7 +733,9 @@ static int parse_trak(struct mp4_demux *m, const uint8_t *trak, uint64_t size,
 
 	if (!find_box(mdia, mdia_sz, FOURCC('m', 'i', 'n', 'f'), &minf, &minf_sz))
 		return MP4_ERR_FORMAT;
-	if (!find_box(minf, minf_sz, FOURCC('s', 't', 'b', 'l'), &stbl, &stbl_sz))
+	if (!boxes_complete(minf, minf_sz) ||
+	    !find_box(minf, minf_sz, FOURCC('s', 't', 'b', 'l'), &stbl, &stbl_sz) ||
+	    !boxes_complete(stbl, stbl_sz))
 		return MP4_ERR_FORMAT;
 	if (!find_box(stbl, stbl_sz, FOURCC('s', 't', 's', 'd'), &stsd, &stsd_sz))
 		return MP4_ERR_FORMAT;
@@ -604,8 +754,9 @@ static int parse_trak(struct mp4_demux *m, const uint8_t *trak, uint64_t size,
 		}
 	}
 
-	if (build_samples(m, stbl, stbl_sz) < 0)
-		return MP4_ERR_FORMAT;
+	int rc = build_samples(m, stbl, stbl_sz, layout);
+	if (rc < 0)
+		return rc == MP4_ERR_LIMIT ? rc : MP4_ERR_FORMAT;
 
 	/* mdhd: timescale at +12 (version 0) / +20 (version 1) */
 	{
@@ -628,8 +779,9 @@ static int parse_trak(struct mp4_demux *m, const uint8_t *trak, uint64_t size,
 static int open_track(struct mp4_demux *m, const char *path, bool audio)
 {
 	struct stat st;
-	const uint8_t *moov;
-	uint64_t moov_sz;
+	const uint8_t *moov = NULL;
+	uint64_t moov_sz = 0;
+	struct media_layout layout = {0};
 	struct box_iter it;
 	uint32_t type;
 	const uint8_t *payload;
@@ -646,7 +798,8 @@ static int open_track(struct mp4_demux *m, const char *path, bool audio)
 		fprintf(stderr, "mp4: cannot open %s\n", path);
 		return -1;
 	}
-	if (fstat(m->fd, &st) < 0 || st.st_size <= 0)
+	if (fstat(m->fd, &st) < 0 || st.st_size <= 0 ||
+	    (uint64_t)st.st_size > PTRDIFF_MAX)
 		goto fail;
 
 	m->map_size = (uint64_t)st.st_size;
@@ -657,11 +810,10 @@ static int open_track(struct mp4_demux *m, const char *path, bool audio)
 		goto fail;
 	}
 
-	if (!find_box(m->map, m->map_size, FOURCC('m', 'o', 'o', 'v'), &moov,
-		      &moov_sz)) {
-		fprintf(stderr, "mp4: no moov box\n");
+	layout.budget = track_budget();
+	result = read_layout(m, &layout, &moov, &moov_sz);
+	if (result < 0)
 		goto fail;
-	}
 
 	/* Iterate trak boxes, pick the video one. */
 	if (find_box(moov, moov_sz, FOURCC('m','v','h','d'), &payload, &payload_sz) &&
@@ -673,7 +825,7 @@ static int open_track(struct mp4_demux *m, const char *path, bool audio)
 	while (box_next(&it, &type, &payload, &payload_sz)) {
 		if (type != FOURCC('t', 'r', 'a', 'k'))
 			continue;
-		result = parse_trak(m, payload, payload_sz, audio, movie_scale);
+		result = parse_trak(m, payload, payload_sz, audio, movie_scale, &layout);
 		if (result == MP4_OK) {
 			found = true;
 			break;
@@ -683,7 +835,8 @@ static int open_track(struct mp4_demux *m, const char *path, bool audio)
 	}
 
 	if (!found) {
-		fprintf(stderr, "mp4: %s %s track\n", result == MP4_ERR_NO_TRACK ? "no" : "unsupported or malformed",
+		fprintf(stderr, "mp4: %s %s track\n", result == MP4_ERR_LIMIT ? "working set too large for" :
+			result == MP4_ERR_NO_TRACK ? "no" : "unsupported or malformed",
 			audio ? "AAC-LC audio" : "video");
 		goto fail;
 	}
@@ -722,11 +875,13 @@ static int open_track(struct mp4_demux *m, const char *path, bool audio)
 	}
 
 	munmap((void *)m->map, m->map_size);
+	free(layout.ranges);
 	m->map = NULL;
 	m->map_size = 0;
 	return 0;
 
 fail:
+	free(layout.ranges);
 	mp4_close(m);
 	return result;
 }
@@ -758,6 +913,13 @@ void mp4_close(struct mp4_demux *m)
 	m->fd = -1;
 }
 
+static mp4_sample_guard sample_guard;
+
+void mp4_set_sample_guard(mp4_sample_guard guard)
+{
+	sample_guard = guard;
+}
+
 int mp4_read_sample(struct mp4_demux *m, unsigned int index,
 		    const uint8_t **data, uint32_t *size)
 {
@@ -770,6 +932,8 @@ int mp4_read_sample(struct mp4_demux *m, unsigned int index,
 	if (s->size > m->sample_buf_cap)
 		return MP4_ERR_RANGE;	/* can't happen: buf == max_sample_size */
 
+	if (sample_guard && sample_guard(m, index))
+		return MP4_ERR_IO;
 	n = pread(m->fd, m->sample_buf, s->size, (off_t)s->offset);
 	if (n < 0 || (uint32_t)n != s->size)
 		return MP4_ERR_IO;	/* short read / EIO: card gone, stop */

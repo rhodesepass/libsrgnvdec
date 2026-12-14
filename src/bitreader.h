@@ -21,6 +21,7 @@ struct bitreader {
 	const uint8_t *data;
 	unsigned int size;	/* bytes */
 	unsigned int n_epb;	/* emulation prevention bytes skipped */
+	bool failed;		/* also records failures through value-only readers */
 
 	unsigned int byte;	/* next byte index to consume (incl. EPB) */
 	unsigned int bits_in_cache;
@@ -52,5 +53,6 @@ unsigned int br_remaining(const struct bitreader *br);		/* bits left */
 unsigned int br_epb_count(const struct bitreader *br);
 bool br_byte_aligned(const struct bitreader *br);
 bool br_more_rbsp_data(const struct bitreader *br);
+bool br_finish_rbsp(struct bitreader *br);
 
 #endif /* _VDEC_BITREADER_H_ */

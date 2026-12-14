@@ -47,7 +47,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		memset(&hdr, 0, sizeof(hdr));
 		if (hevc_parser_parse_slice(&p, &n, &hdr) < 0)
 			continue;
-		hevc_parser_compute_poc(&p, &hdr);
+		if (hevc_parser_compute_poc(&p, &hdr) < 0)
+			continue;
 
 		const struct hevc_sps *sps = hevc_parser_sps_for_slice(&p, &hdr);
 		const struct hevc_pps *pps =

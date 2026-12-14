@@ -214,7 +214,7 @@ int hevc_dpb_begin_frame(struct hevc_dpb *d, const struct hevc_slice_hdr *h,
 			struct hevc_dpb_pic *p;
 
 			/* msb 缺席时按 POC 低位匹配 */
-			lsb_mask = h->lt_msb_present[i] ? 0 : 0xff;
+			lsb_mask = h->lt_msb_present[i] ? 0 : h->poc_lsb_mask;
 			p = find_by_poc(d, h->lt_poc[i], true, lsb_mask);
 			if (!p)
 				continue;

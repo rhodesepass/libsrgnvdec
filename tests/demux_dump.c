@@ -10,7 +10,7 @@ int main(int argc, char **argv)
 		return 2;
 	int ret = !strcmp(argv[1], "audio") ? mp4_open_audio(&m, argv[2]) : mp4_open(&m, argv[2]);
 	if (ret)
-		return 1;
+		return ret == MP4_ERR_LIMIT ? 3 : 1;
 	for (unsigned int i = 0; i < m.samples_count; i++) {
 		const struct mp4_sample *s = &m.samples[i];
 		printf("%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\n",

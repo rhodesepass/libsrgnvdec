@@ -41,6 +41,7 @@ enum {
 	MP4_ERR_IO    = -2,	/* pread failed/short — source likely gone */
 	MP4_ERR_NO_TRACK = -3,
 	MP4_ERR_FORMAT = -4,
+	MP4_ERR_LIMIT = -5,	/* per-track working set exceeds the device budget */
 };
 
 struct mp4_demux {
@@ -78,6 +79,14 @@ int mp4_open(struct mp4_demux *m, const char *path);
  * duration_us is the edited track end on the shared movie timeline. */
 int mp4_open_audio(struct mp4_demux *m, const char *path);
 void mp4_close(struct mp4_demux *m);
+/* Set before opening tracks, clear after all decoder threads have joined.
+ * A single-source player may wait for progressive data before each pread.
+ * The callback can run concurrently on the AAC and video threads. */
+typedef int (*mp4_sample_guard)(const struct mp4_demux *, unsigned int index);
+void mp4_set_sample_guard(mp4_sample_guard guard);
+/* Consecutive visible samples at initial random access whose PTS precede
+ * every later sample. Stops at the next sync sample. */
+unsigned int mp4_startup_ordered_prefix(const struct mp4_demux *m);
 
 /* Read sample `index` into the demux's reusable buffer via pread().
  * On MP4_OK, *data points to the buffer (valid until the next call) and *size

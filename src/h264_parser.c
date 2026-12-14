@@ -187,9 +187,30 @@ static void parse_scaling_lists(struct bitreader *br, bool transform_8x8,
 	}
 }
 
+/* 在写入紧凑的 UAPI 字段之前检查原值，以免截断成另一个有效参数。 */
+static uint32_t ue_max(struct bitreader *br, uint32_t max)
+{
+	uint32_t v = br_ue_v(br);
+	if (v > max) {
+		br->failed = true;
+		return 0;
+	}
+	return v;
+}
+
+static int32_t se_range(struct bitreader *br, int32_t min, int32_t max)
+{
+	int32_t v = br_se_v(br);
+	if (v < min || v > max) {
+		br->failed = true;
+		return 0;
+	}
+	return v;
+}
+
 static void skip_hrd_parameters(struct bitreader *br)
 {
-	uint32_t cpb_cnt_minus1 = br_ue_v(br);
+	uint32_t cpb_cnt_minus1 = ue_max(br, 31);
 	unsigned int i;
 
 	br_u(br, 8);			/* bit_rate_scale + cpb_size_scale */
@@ -203,7 +224,7 @@ static void skip_hrd_parameters(struct bitreader *br)
 
 /*
  * VUI 只取 bitstream_restriction 的 DPB 上限(决定 capture buffer 数)，
- * 其余全部跳读。bitreader 越界读返回 0，最后做合理性校验兜底。
+ * 其余全部跳读。
  */
 static void parse_vui(struct bitreader *br, struct h264_sps *s)
 {
@@ -250,8 +271,9 @@ static void parse_vui(struct bitreader *br, struct h264_sps *s)
 	reorder = br_ue_v(br);
 	dec_buf = br_ue_v(br);
 
-	if (dec_buf >= 1 && dec_buf <= 16 && reorder <= dec_buf &&
-	    dec_buf >= s->max_num_ref_frames) {
+	if (dec_buf > 16 || reorder > dec_buf || dec_buf < s->max_num_ref_frames) {
+		br->failed = true;
+	} else if (dec_buf) {
 		s->vui_max_num_reorder_frames = reorder;
 		s->vui_max_dec_frame_buffering = dec_buf;
 		s->vui_reorder_valid = true;
@@ -263,7 +285,7 @@ int h264_parser_parse_param_nal(struct h264_parser *p, const struct nalu *n)
 	unsigned int type = nalu_h264_type(n);
 	struct bitreader br;
 
-	if (n->size < 1)
+	if (n->size < 2 || (n->data[0] & 0x80) || !(n->data[0] & 0x60))
 		return -1;
 
 	/* parse RBSP after the 1-byte NAL header */
@@ -291,11 +313,11 @@ int h264_parser_parse_param_nal(struct h264_parser *p, const struct nalu *n)
 		    s.profile_idc == 128 || s.profile_idc == 138 ||
 		    s.profile_idc == 139 || s.profile_idc == 134 ||
 		    s.profile_idc == 135) {
-			s.chroma_format_idc = br_ue_v(&br);
+			s.chroma_format_idc = ue_max(&br, 3);
 			if (s.chroma_format_idc == 3)
 				s.separate_colour_plane_flag = br_u1(&br);
-			s.bit_depth_luma_minus8 = br_ue_v(&br);
-			s.bit_depth_chroma_minus8 = br_ue_v(&br);
+			s.bit_depth_luma_minus8 = ue_max(&br, 6);
+			s.bit_depth_chroma_minus8 = ue_max(&br, 6);
 			s.qpprime_y_zero_transform_bypass_flag = br_u1(&br);
 			s.seq_scaling_matrix_present_flag = br_u1(&br);
 			if (s.seq_scaling_matrix_present_flag)
@@ -304,30 +326,24 @@ int h264_parser_parse_param_nal(struct h264_parser *p, const struct nalu *n)
 						    s.scaling_list_8x8, NULL);
 		}
 
-		/* 规范范围 0..12。后面都用作 1<<(x+4) 的移位量与 br_u(x+4) 的位数,
-		 * 畸形 SPS 给出更大值会触发移位指数溢出 UB, 在源头钳死保护所有使用点。 */
-		s.log2_max_frame_num_minus4 = br_ue_v(&br);
-		if (s.log2_max_frame_num_minus4 > 12)
-			s.log2_max_frame_num_minus4 = 12;
-		s.pic_order_cnt_type = br_ue_v(&br);
+		s.log2_max_frame_num_minus4 = ue_max(&br, 12);
+		s.pic_order_cnt_type = ue_max(&br, 2);
 		if (s.pic_order_cnt_type == 0) {
-			s.log2_max_pic_order_cnt_lsb_minus4 = br_ue_v(&br);
-			if (s.log2_max_pic_order_cnt_lsb_minus4 > 12)
-				s.log2_max_pic_order_cnt_lsb_minus4 = 12;
+			s.log2_max_pic_order_cnt_lsb_minus4 = ue_max(&br, 12);
 		} else if (s.pic_order_cnt_type == 1) {
 			s.delta_pic_order_always_zero_flag = br_u1(&br);
 			s.offset_for_non_ref_pic = br_se_v(&br);
 			s.offset_for_top_to_bottom_field = br_se_v(&br);
-			s.num_ref_frames_in_pic_order_cnt_cycle = br_ue_v(&br);
+			s.num_ref_frames_in_pic_order_cnt_cycle = ue_max(&br, 255);
 			for (i = 0; i < s.num_ref_frames_in_pic_order_cnt_cycle &&
 				    i < 255; i++)
 				s.offset_for_ref_frame[i] = br_se_v(&br);
 		}
 
-		s.max_num_ref_frames = br_ue_v(&br);
+		s.max_num_ref_frames = ue_max(&br, 16);
 		s.gaps_in_frame_num_value_allowed_flag = br_u1(&br);
-		s.pic_width_in_mbs_minus1 = br_ue_v(&br);
-		s.pic_height_in_map_units_minus1 = br_ue_v(&br);
+		s.pic_width_in_mbs_minus1 = ue_max(&br, UINT16_MAX);
+		s.pic_height_in_map_units_minus1 = ue_max(&br, UINT16_MAX);
 		s.frame_mbs_only_flag = br_u1(&br);
 		if (!s.frame_mbs_only_flag)
 			s.mb_adaptive_frame_field_flag = br_u1(&br);
@@ -342,6 +358,8 @@ int h264_parser_parse_param_nal(struct h264_parser *p, const struct nalu *n)
 		if (br_u1(&br))		/* vui_parameters_present */
 			parse_vui(&br, &s);
 
+		if (!br_finish_rbsp(&br))
+			return -1;
 		s.valid = true;
 		p->sps[s.seq_parameter_set_id] = s;
 		return 0;
@@ -365,18 +383,18 @@ int h264_parser_parse_param_nal(struct h264_parser *p, const struct nalu *n)
 
 		pp.entropy_coding_mode_flag = br_u1(&br);
 		pp.bottom_field_pic_order_in_frame_present_flag = br_u1(&br);
-		pp.num_slice_groups_minus1 = br_ue_v(&br);
-		if (pp.num_slice_groups_minus1 > 0) {
-			/* slice group map syntax not needed for cedrus targets;
-			 * such streams are uncommon. Bail to flat handling. */
-		}
-		pp.num_ref_idx_l0_default_active_minus1 = br_ue_v(&br);
-		pp.num_ref_idx_l1_default_active_minus1 = br_ue_v(&br);
+		pp.num_slice_groups_minus1 = ue_max(&br, 7);
+		if (pp.num_slice_groups_minus1)
+			return SRGNVDEC_PARSE_UNSUPPORTED;
+		pp.num_ref_idx_l0_default_active_minus1 = ue_max(&br, 31);
+		pp.num_ref_idx_l1_default_active_minus1 = ue_max(&br, 31);
 		pp.weighted_pred_flag = br_u1(&br);
 		pp.weighted_bipred_idc = br_u(&br, 2);
-		pp.pic_init_qp_minus26 = br_se_v(&br);
-		pp.pic_init_qs_minus26 = br_se_v(&br);
-		pp.chroma_qp_index_offset = br_se_v(&br);
+		if (pp.weighted_bipred_idc == 3)
+			return -1;
+		pp.pic_init_qp_minus26 = se_range(&br, -26 - (sps ? 6 * sps->bit_depth_luma_minus8 : 0), 25);
+		pp.pic_init_qs_minus26 = se_range(&br, -26, 25);
+		pp.chroma_qp_index_offset = se_range(&br, -12, 12);
 		pp.deblocking_filter_control_present_flag = br_u1(&br);
 		pp.constrained_intra_pred_flag = br_u1(&br);
 		pp.redundant_pic_cnt_present_flag = br_u1(&br);
@@ -391,9 +409,11 @@ int h264_parser_parse_param_nal(struct h264_parser *p, const struct nalu *n)
 						    cfi, pp.scaling_list_4x4,
 						    pp.scaling_list_8x8, sps);
 			}
-			pp.second_chroma_qp_index_offset = br_se_v(&br);
+			pp.second_chroma_qp_index_offset = se_range(&br, -12, 12);
 		}
 
+		if (!br_finish_rbsp(&br))
+			return -1;
 		pp.valid = true;
 		p->pps[pp.pic_parameter_set_id] = pp;
 		return 0;
@@ -405,51 +425,64 @@ int h264_parser_parse_param_nal(struct h264_parser *p, const struct nalu *n)
 int h264_parser_parse_avcc(struct h264_parser *p, const uint8_t *avcc,
 			   unsigned int size)
 {
-	unsigned int pos = 5; /* skip version, profile, compat, level, lenSize */
-	unsigned int i, count;
+	unsigned int pos = 5;
+	unsigned int group, i;
 
-	if (size < 7)
+	if (!avcc || size < 7 || avcc[0] != 1)
 		return -1;
 
-	count = avcc[pos++] & 0x1f;	/* numOfSequenceParameterSets */
-	for (i = 0; i < count; i++) {
-		unsigned int len;
-		struct nalu n;
-		if (pos + 2 > size)
+	for (group = 0; group < 2; group++) {
+		unsigned int count, type = group ? H264_NAL_PPS : H264_NAL_SPS;
+
+		if (pos == size)
 			return -1;
-		len = (avcc[pos] << 8) | avcc[pos + 1];
-		pos += 2;
-		if (pos + len > size)
-			return -1;
-		n.data = avcc + pos;
-		n.size = len;
-		h264_parser_parse_param_nal(p, &n);
-		pos += len;
+		count = avcc[pos++] & (group ? 0xff : 0x1f);
+		for (i = 0; i < count; i++) {
+			struct nalu n;
+			int rc;
+
+			if (size - pos < 2)
+				return -1;
+			n.size = (avcc[pos] << 8) | avcc[pos + 1];
+			pos += 2;
+			n.data = avcc + pos;
+			if (n.size > size - pos || nalu_h264_type(&n) != type)
+				return -1;
+			rc = h264_parser_parse_param_nal(p, &n);
+			if (rc < 0)
+				return rc;
+			pos += n.size;
+		}
 	}
 
-	if (pos >= size)
+	if (pos != size) {
+		unsigned int count;
+
+		/* High-profile records can append chroma and depth fields plus SPS extensions. */
+		if (size - pos < 4)
+			return -1;
+		pos += 3;
+		count = avcc[pos++];
+		for (i = 0; i < count; i++) {
+			unsigned int length;
+
+			if (size - pos < 2)
+				return -1;
+			length = (avcc[pos] << 8) | avcc[pos + 1];
+			pos += 2;
+			if (!length || length > size - pos ||
+			    (avcc[pos] & 0x9f) != 13)
+				return -1;
+			pos += length;
+		}
+	}
+	if (pos != size)
 		return -1;
-	count = avcc[pos++];		/* numOfPictureParameterSets */
-	for (i = 0; i < count; i++) {
-		unsigned int len;
-		struct nalu n;
-		if (pos + 2 > size)
-			return -1;
-		len = (avcc[pos] << 8) | avcc[pos + 1];
-		pos += 2;
-		if (pos + len > size)
-			return -1;
-		n.data = avcc + pos;
-		n.size = len;
-		h264_parser_parse_param_nal(p, &n);
-		pos += len;
-	}
-
 	return 0;
 }
 
 static void parse_one_rplm(struct bitreader *br, bool *flag,
-			   struct h264_rplm *list, uint8_t *count)
+			   struct h264_rplm *list, uint8_t *count, unsigned int max_pic_num)
 {
 	*flag = br_u1(br);
 	if (!*flag)
@@ -462,30 +495,27 @@ static void parse_one_rplm(struct bitreader *br, bool *flag,
 			break;
 		if (idc == 3)
 			break;
-		if (*count < 32) {
-			list[*count].idc = idc;
-			if (!br_ue(br, &list[*count].val)) /* abs_diff or lt_pic_num */
-				break;
-			(*count)++;
-		} else {
-			uint32_t skip;
-			if (!br_ue(br, &skip))
-				break;
+		if (*count >= 32 || idc > 2) {
+			br->failed = true;
+			break;
 		}
+		list[*count].idc = idc;
+		list[*count].val = ue_max(br, idc == 2 ? 31 : max_pic_num - 1);
+		(*count)++;
 	}
 }
 
 static void parse_ref_pic_list_modification(struct bitreader *br,
-					    struct h264_slice_hdr *h)
+					    struct h264_slice_hdr *h, unsigned int max_pic_num)
 {
 	uint8_t st = h->slice_type % 5;
 
 	if (st != H264_SLICE_I && st != H264_SLICE_SI)
 		parse_one_rplm(br, &h->ref_pic_list_modification_flag_l0,
-			       h->rplm_l0, &h->n_rplm_l0);
+			       h->rplm_l0, &h->n_rplm_l0, max_pic_num);
 	if (st == H264_SLICE_B)
 		parse_one_rplm(br, &h->ref_pic_list_modification_flag_l1,
-			       h->rplm_l1, &h->n_rplm_l1);
+			       h->rplm_l1, &h->n_rplm_l1, max_pic_num);
 }
 
 static void parse_pred_weight_table(struct bitreader *br,
@@ -497,16 +527,9 @@ static void parse_pred_weight_table(struct bitreader *br,
 	int num_l1 = h->num_ref_idx_l1_active_minus1 + 1;
 	int list, i, j;
 
-	/* 规范范围 0..7。畸形码流给出更大值会让下面 1<<denom 触发有符号移位 UB,
-	 * 且该值随后填入 V4L2 控制发给硬件, 一并按规范上限钳死。 */
-	h->luma_log2_weight_denom = br_ue_v(br);
-	if (h->luma_log2_weight_denom > 7)
-		h->luma_log2_weight_denom = 7;
-	if (chroma_array_type != 0) {
-		h->chroma_log2_weight_denom = br_ue_v(br);
-		if (h->chroma_log2_weight_denom > 7)
-			h->chroma_log2_weight_denom = 7;
-	}
+	h->luma_log2_weight_denom = ue_max(br, 7);
+	if (chroma_array_type != 0)
+		h->chroma_log2_weight_denom = ue_max(br, 7);
 	h->has_pred_weights = true;
 
 	for (list = 0; list < 2; list++) {
@@ -527,14 +550,14 @@ static void parse_pred_weight_table(struct bitreader *br,
 			}
 
 			if (br_u1(br)) {	/* luma_weight_lX_flag */
-				wf->luma_weight[i] = br_se_v(br);
-				wf->luma_offset[i] = br_se_v(br);
+				wf->luma_weight[i] = se_range(br, -128, 127);
+				wf->luma_offset[i] = se_range(br, -128, 127);
 			}
 			if (chroma_array_type != 0) {
 				if (br_u1(br)) {	/* chroma_weight_lX_flag */
 					for (j = 0; j < 2; j++) {
-						wf->chroma_weight[i][j] = br_se_v(br);
-						wf->chroma_offset[i][j] = br_se_v(br);
+						wf->chroma_weight[i][j] = se_range(br, -128, 127);
+						wf->chroma_offset[i][j] = se_range(br, -128, 127);
 					}
 				}
 			}
@@ -543,7 +566,7 @@ static void parse_pred_weight_table(struct bitreader *br,
 }
 
 static void parse_dec_ref_pic_marking(struct bitreader *br,
-				      struct h264_slice_hdr *h)
+				      struct h264_slice_hdr *h, unsigned int max_pic_num)
 {
 	unsigned int start_pos = br_pos(br);
 	unsigned int start_epb = br_epb_count(br);
@@ -557,15 +580,19 @@ static void parse_dec_ref_pic_marking(struct bitreader *br,
 			uint32_t op;
 			do {
 				uint32_t a1 = 0, a2 = 0;
-				op = br_ue_v(br);
+				op = ue_max(br, 6);
+				if (op && h->n_mmco == 32) {
+					br->failed = true;
+					break;
+				}
 				if (op == 1 || op == 3)
-					a1 = br_ue_v(br); /* difference_of_pic_nums_minus1 */
+					a1 = ue_max(br, max_pic_num - 1);
 				if (op == 2)
-					a1 = br_ue_v(br); /* long_term_pic_num */
+					a1 = ue_max(br, 31);
 				if (op == 3 || op == 6)
-					a2 = br_ue_v(br); /* long_term_frame_idx */
+					a2 = ue_max(br, 15);
 				if (op == 4)
-					a1 = br_ue_v(br); /* max_long_term_frame_idx_plus1 */
+					a1 = ue_max(br, 16);
 				if (op != 0 && h->n_mmco < 32) {
 					h->mmco[h->n_mmco].op = op;
 					h->mmco[h->n_mmco].arg1 = a1;
@@ -590,7 +617,8 @@ int h264_parser_parse_slice(struct h264_parser *p, const struct nalu *n,
 	uint8_t chroma_array_type;
 	unsigned int start_pos, start_epb;
 
-	if (n->size < 1)
+	if (n->size < 2 || (n->data[0] & 0x80) ||
+	    (nalu_h264_type(n) != H264_NAL_SLICE && nalu_h264_type(n) != H264_NAL_IDR))
 		return -1;
 
 	memset(h, 0, sizeof(*h));
@@ -601,8 +629,8 @@ int h264_parser_parse_slice(struct h264_parser *p, const struct nalu *n,
 	br_init(&br, n->data + 1, n->size - 1);
 
 	h->first_mb_in_slice = br_ue_v(&br);
-	h->slice_type = br_ue_v(&br);
-	h->pic_parameter_set_id = br_ue_v(&br);
+	h->slice_type = ue_max(&br, 9);
+	h->pic_parameter_set_id = ue_max(&br, 255);
 
 	pps = h264_parser_get_pps(p, h->pic_parameter_set_id);
 	if (!pps)
@@ -625,7 +653,7 @@ int h264_parser_parse_slice(struct h264_parser *p, const struct nalu *n,
 	}
 
 	if (h->idr)
-		h->idr_pic_id = br_ue_v(&br);
+		h->idr_pic_id = ue_max(&br, UINT16_MAX);
 
 	start_pos = br_pos(&br);
 	start_epb = br_epb_count(&br);
@@ -662,15 +690,16 @@ int h264_parser_parse_slice(struct h264_parser *p, const struct nalu *n,
 		    st == H264_SLICE_B) {
 			h->num_ref_idx_active_override_flag = br_u1(&br);
 			if (h->num_ref_idx_active_override_flag) {
-				h->num_ref_idx_l0_active_minus1 = br_ue_v(&br);
+				h->num_ref_idx_l0_active_minus1 = ue_max(&br, 31);
 				if (st == H264_SLICE_B)
 					h->num_ref_idx_l1_active_minus1 =
-						br_ue_v(&br);
+						ue_max(&br, 31);
 			}
 		}
 	}
 
-	parse_ref_pic_list_modification(&br, h);
+	unsigned int max_pic_num = 1u << (sps->log2_max_frame_num_minus4 + 4 + h->field_pic_flag);
+	parse_ref_pic_list_modification(&br, h, max_pic_num);
 
 	if ((pps->weighted_pred_flag &&
 	     ((h->slice_type % 5) == H264_SLICE_P ||
@@ -680,14 +709,17 @@ int h264_parser_parse_slice(struct h264_parser *p, const struct nalu *n,
 		parse_pred_weight_table(&br, h, chroma_array_type);
 
 	if (h->nal_ref_idc != 0)
-		parse_dec_ref_pic_marking(&br, h);
+		parse_dec_ref_pic_marking(&br, h, max_pic_num);
 
 	if (pps->entropy_coding_mode_flag &&
 	    (h->slice_type % 5) != H264_SLICE_I &&
 	    (h->slice_type % 5) != H264_SLICE_SI)
-		h->cabac_init_idc = br_ue_v(&br);
+		h->cabac_init_idc = ue_max(&br, 2);
 
-	h->slice_qp_delta = br_se_v(&br);
+	h->slice_qp_delta = se_range(&br, -87, 87);
+	int qp = 26 + pps->pic_init_qp_minus26 + h->slice_qp_delta;
+	if (qp < -(6 * sps->bit_depth_luma_minus8) || qp > 51)
+		return -1;
 
 	if ((h->slice_type % 5) == H264_SLICE_SP ||
 	    (h->slice_type % 5) == H264_SLICE_SI) {
@@ -697,10 +729,10 @@ int h264_parser_parse_slice(struct h264_parser *p, const struct nalu *n,
 	}
 
 	if (pps->deblocking_filter_control_present_flag) {
-		h->disable_deblocking_filter_idc = br_ue_v(&br);
+		h->disable_deblocking_filter_idc = ue_max(&br, 2);
 		if (h->disable_deblocking_filter_idc != 1) {
-			h->slice_alpha_c0_offset_div2 = br_se_v(&br);
-			h->slice_beta_offset_div2 = br_se_v(&br);
+			h->slice_alpha_c0_offset_div2 = se_range(&br, -6, 6);
+			h->slice_beta_offset_div2 = se_range(&br, -6, 6);
 		}
 	}
 
@@ -709,8 +741,7 @@ int h264_parser_parse_slice(struct h264_parser *p, const struct nalu *n,
 	h->header_size = br_pos(&br);
 	h->n_emulation_prevention_bytes = br_epb_count(&br);
 
-	(void)chroma_array_type;
-	return 0;
+	return br.failed || !br_remaining(&br) ? -1 : 0;
 }
 
 void h264_parser_compute_poc(struct h264_parser *p,

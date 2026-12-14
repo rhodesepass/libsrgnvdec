@@ -12,6 +12,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* 与 stream 层的 SRGNVDEC_STREAM_UNSUPPORTED 一致，裸流解析器也可单独使用。 */
+#define SRGNVDEC_PARSE_UNSUPPORTED (-3)
+
 struct nalu {
 	const uint8_t *data;	/* points at NAL header byte */
 	unsigned int size;	/* bytes, including NAL header */

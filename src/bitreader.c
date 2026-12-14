@@ -10,6 +10,7 @@ void br_init(struct bitreader *br, const uint8_t *data, unsigned int size)
 	br->data = data;
 	br->size = size;
 	br->n_epb = 0;
+	br->failed = false;
 	br->byte = 0;
 	br->bits_in_cache = 0;
 	br->first_byte = 0xff;
@@ -21,26 +22,23 @@ bool br_read(struct bitreader *br, uint32_t *val, unsigned int nbits)
 {
 	unsigned int shift;
 
+	if (br->failed)
+		return false;
 	if (nbits == 0) {
 		*val = 0;
 		return true;
 	}
-	if (nbits > 32)
+	if (nbits > 32) {
+		br->failed = true;
 		return false;
-
-	if (br->byte * 8 + (nbits - br->bits_in_cache) > br->size * 8)
-		return false;
+	}
 
 	while (br->bits_in_cache < nbits) {
 		uint8_t byte;
 
 	next_byte:
 		if (br->byte >= br->size) {
-			/* 循环中途撞到数据末尾: bits_in_cache 此刻已被本轮累加过,
-			 * 若原样带着脏值返回, 忽略错误继续解析的调用方(br_ue_v 等)
-			 * 下次 read 会算出 shift>=8 → 移位指数溢出 UB。置入一致的
-			 * "读空"死态, 让后续 read 都靠开头的守卫干净失败。 */
-			br->byte = br->size;
+			br->failed = true;
 			br->bits_in_cache = 0;
 			return false;
 		}
@@ -101,12 +99,13 @@ bool br_ue(struct bitreader *br, uint32_t *val)
 	if (!br_read(br, &bit, 1))
 		return false;
 	while (bit == 0) {
-		i++;
+		if (++i > 31) {
+			br->failed = true;
+			return false;
+		}
 		if (!br_read(br, &bit, 1))
 			return false;
 	}
-	if (i > 31)
-		return false;
 	if (!br_read(br, &value, i))
 		return false;
 
@@ -187,4 +186,14 @@ bool br_more_rbsp_data(const struct bitreader *br)
 		nbits = 8;
 	}
 	return false;
+}
+
+bool br_finish_rbsp(struct bitreader *br)
+{
+	if (!br_u1(br))
+		return false;
+	while (!br_byte_aligned(br))
+		if (br_u1(br))
+			return false;
+	return !br->failed && !br_remaining(br);
 }

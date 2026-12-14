@@ -1,8 +1,7 @@
 /*
  * H.265/HEVC 参数集 + slice segment header 解析。语法条款号按 ITU-T H.265。
  *
- * 只解 stateless 解码器要的东西，CTU 层交给硬件。VUI / *_extension 一律不解 ——
- * 它们都在各自语法结构的末尾，后面没有我们要的字段。
+ * CTU 层交给硬件，参数集中的可选语法需走到 RBSP 结束位。
  */
 
 #include <string.h>
@@ -10,7 +9,7 @@
 #include "hevc_parser.h"
 #include "bitreader.h"
 
-#define HEVC_MAX_SUB_LAYERS	8
+#define HEVC_MAX_SUB_LAYERS	7
 
 static void *hevc_memzero(void *p, unsigned int n)
 {
@@ -27,6 +26,12 @@ void hevc_parser_reset_poc(struct hevc_parser *p)
 	p->prev_tid0_poc_lsb = 0;
 	p->prev_tid0_poc_msb = 0;
 	p->poc_seeded = false;
+}
+
+bool hevc_parser_has_vps(const struct hevc_parser *p, const struct hevc_sps *sps)
+{
+	return sps && sps->video_parameter_set_id < HEVC_MAX_VPS_COUNT &&
+		sps->max_sub_layers_minus1 < p->vps_sub_layers[sps->video_parameter_set_id];
 }
 
 const struct hevc_sps *hevc_parser_get_sps(const struct hevc_parser *p, int id)
@@ -78,24 +83,29 @@ void hevc_sps_crop(const struct hevc_sps *sps, unsigned int *w, unsigned int *h)
 	*h = ch;
 }
 
-/* ---- 7.3.3 profile_tier_level：一个字段都不要，只需精确跳过 ---- */
+/* ---- 7.3.3 profile_tier_level ---- */
 
-static bool skip_profile_tier_level(struct bitreader *br, bool profile_present,
-				    unsigned int max_sub_layers_minus1)
+static int parse_profile_tier_level(struct bitreader *br, unsigned int max_sub_layers_minus1)
 {
 	bool sub_profile[HEVC_MAX_SUB_LAYERS], sub_level[HEVC_MAX_SUB_LAYERS];
 	unsigned int i;
 
-	if (profile_present) {
-		/* profile_space(2) tier(1) idc(5) compat[32] + 4 flag + 43 保留 + 1 */
-		if (!br_skip(br, 2 + 1 + 5 + 32 + 4 + 43 + 1))
-			return false;
-	}
+	unsigned int space = br_u(br, 2);
+	br_u1(br);
+	unsigned int profile = br_u(br, 5);
+	uint32_t compatibility = br_u(br, 32);
+	if (br->failed)
+		return -1;
+	/* Main、Main 10 的 8-bit 子集和 Main Still Picture 共享基础语法。 */
+	if (space || (!(profile >= 1 && profile <= 3) && !(compatibility & 0x70000000)))
+		return SRGNVDEC_PARSE_UNSUPPORTED;
+	if (!br_skip(br, 48))
+		return -1;
 	if (!br_skip(br, 8))		/* general_level_idc */
-		return false;
+		return -1;
 
 	if (max_sub_layers_minus1 > HEVC_MAX_SUB_LAYERS - 1)
-		return false;
+		return -1;
 	for (i = 0; i < max_sub_layers_minus1; i++) {
 		sub_profile[i] = br_u1(br);
 		sub_level[i] = br_u1(br);
@@ -103,15 +113,15 @@ static bool skip_profile_tier_level(struct bitreader *br, bool profile_present,
 	/* 子层数不足 8 时补齐到 8 个 2 bit 保留位 */
 	if (max_sub_layers_minus1 > 0 &&
 	    !br_skip(br, 2 * (8 - max_sub_layers_minus1)))
-		return false;
+		return -1;
 
 	for (i = 0; i < max_sub_layers_minus1; i++) {
 		if (sub_profile[i] && !br_skip(br, 2 + 1 + 5 + 32 + 4 + 43 + 1))
-			return false;
+			return -1;
 		if (sub_level[i] && !br_skip(br, 8))
-			return false;
+			return -1;
 	}
-	return br_remaining(br) > 0;
+	return br->failed ? -1 : 0;
 }
 
 /* ---- 7.3.4 scaling_list_data：不取值，但必须精确走完 ---- */
@@ -313,6 +323,135 @@ static bool parse_st_rps(struct bitreader *br, unsigned int idx,
 
 /* ---- 7.3.2.2 SPS ---- */
 
+static bool skip_hrd(struct bitreader *br, unsigned int last_layer)
+{
+	unsigned int nal = br_u1(br), vcl = br_u1(br);
+	bool sub_pic = false;
+	if (nal || vcl) {
+		sub_pic = br_u1(br);
+		if (sub_pic)
+			br_skip(br, 19);
+		br_skip(br, 8 + (sub_pic ? 4 : 0) + 15);
+	}
+	for (unsigned int i = 0; i <= last_layer; i++) {
+		bool fixed_rate = br_u1(br);
+		bool low_delay = false;
+		if (!fixed_rate)
+			fixed_rate = br_u1(br);
+		if (fixed_rate) {
+			if (br_ue_v(br) > 2047)
+				return false;
+		} else {
+			low_delay = br_u1(br);
+		}
+		unsigned int last_cpb = low_delay ? 0 : br_ue_v(br);
+		if (br->failed || last_cpb > 31)
+			return false;
+		for (unsigned int kind = 0; kind < nal + vcl; kind++) {
+			for (unsigned int j = 0; j <= last_cpb; j++) {
+				br_ue_v(br);
+				br_ue_v(br);
+				if (sub_pic) {
+					br_ue_v(br);
+					br_ue_v(br);
+				}
+				br_u1(br);
+			}
+		}
+	}
+	return !br->failed;
+}
+
+static bool skip_timing(struct bitreader *br)
+{
+	if (!br_u(br, 32) || !br_u(br, 32))
+		return false;
+	if (br_u1(br))
+		br_ue_v(br);
+	return !br->failed;
+}
+
+static int parse_vui(struct bitreader *br, unsigned int last_layer)
+{
+	if (br_u1(br) && br_u(br, 8) == 255)
+		br_skip(br, 32);
+	if (br_u1(br))
+		br_u1(br);
+	if (br_u1(br)) {
+		br_skip(br, 4);
+		if (br_u1(br))
+			br_skip(br, 24);
+	}
+	if (br_u1(br)) {
+		if (br_ue_v(br) > 5 || br_ue_v(br) > 5)
+			return -1;
+	}
+	br_u1(br);
+	if (br_u1(br)) /* field_seq_flag */
+		return SRGNVDEC_PARSE_UNSUPPORTED;
+	br_u1(br);
+	if (br_u1(br))
+		for (unsigned int i = 0; i < 4; i++)
+			br_ue_v(br);
+	if (br_u1(br)) {
+		if (!skip_timing(br) || (br_u1(br) && !skip_hrd(br, last_layer)))
+			return -1;
+	}
+	if (br_u1(br)) {
+		br_skip(br, 3);
+		if (br_ue_v(br) > 4095)
+			return -1;
+		for (unsigned int i = 0; i < 4; i++)
+			if (br_ue_v(br) > 16)
+				return -1;
+	}
+	return br->failed ? -1 : 0;
+}
+
+static int finish_parameter_set(struct bitreader *br)
+{
+	if (br_u1(br) && br_u(br, 8))
+		return SRGNVDEC_PARSE_UNSUPPORTED;
+	return br_finish_rbsp(br) ? 0 : -1;
+}
+
+static int parse_vps(struct hevc_parser *p, struct bitreader *br)
+{
+	unsigned int id = br_u(br, 4);
+	if (br_u(br, 2) != 3)
+		return br->failed ? -1 : SRGNVDEC_PARSE_UNSUPPORTED;
+	if (br_u(br, 6)) /* 单层解码无 inter-layer reference */
+		return SRGNVDEC_PARSE_UNSUPPORTED;
+	unsigned int last = br_u(br, 3);
+	bool nested = br_u1(br);
+	if (last > 6 || (!last && !nested) || br_u(br, 16) != 0xffff)
+		return -1;
+	int rc = parse_profile_tier_level(br, last);
+	if (rc < 0)
+		return rc;
+	for (unsigned int i = br_u1(br) ? 0 : last; i <= last; i++) {
+		unsigned int dpb_minus1 = br_ue_v(br);
+		if (dpb_minus1 > 15 || br_ue_v(br) > dpb_minus1)
+			return -1;
+		br_ue_v(br);
+	}
+	if (br_u(br, 6) || br_ue_v(br))
+		return SRGNVDEC_PARSE_UNSUPPORTED;
+	if (br_u1(br)) {
+		if (!skip_timing(br))
+			return -1;
+		unsigned int hrd_count = br_ue_v(br);
+		if (hrd_count > 1 || (hrd_count && (br_ue_v(br) || !skip_hrd(br, last))))
+			return -1;
+	}
+	if (br_u1(br))
+		return SRGNVDEC_PARSE_UNSUPPORTED;
+	if (!br_finish_rbsp(br))
+		return -1;
+	p->vps_sub_layers[id] = last + 1;
+	return 0;
+}
+
 static int parse_sps(struct hevc_parser *p, struct bitreader *br)
 {
 	struct hevc_sps s;
@@ -323,10 +462,13 @@ static int parse_sps(struct hevc_parser *p, struct bitreader *br)
 
 	s.video_parameter_set_id = br_u(br, 4);
 	s.max_sub_layers_minus1 = br_u(br, 3);
-	br_skip(br, 1);				/* sps_temporal_id_nesting_flag */
-
-	if (!skip_profile_tier_level(br, true, s.max_sub_layers_minus1))
+	bool nested = br_u1(br);
+	if (s.max_sub_layers_minus1 > 6 || (!s.max_sub_layers_minus1 && !nested))
 		return -1;
+
+	int rc = parse_profile_tier_level(br, s.max_sub_layers_minus1);
+	if (rc < 0)
+		return rc;
 
 	if (!br_ue(br, &v) || v >= HEVC_MAX_SPS_COUNT)
 		return -1;
@@ -381,7 +523,7 @@ static int parse_sps(struct hevc_parser *p, struct bitreader *br)
 			if (!br_ue(br, &a) || !br_ue(br, &b) || !br_ue(br, &c))
 				return -1;
 			/* 只留最高子层那组，那才是整条流的账 */
-			if (a > 15 || b > 15)
+			if (a > 15 || b > a)
 				return -1;
 			s.max_dec_pic_buffering_minus1 = (uint8_t)a;
 			s.max_num_reorder_pics = (uint8_t)b;
@@ -452,15 +594,19 @@ static int parse_sps(struct hevc_parser *p, struct bitreader *br)
 
 	s.temporal_mvp_enabled_flag = br_u1(br);
 	s.strong_intra_smoothing_enabled_flag = br_u1(br);
-	/* 后面是 vui_parameters + sps_extension，都不要 */
-
-	if (br_remaining(br) == 0)
-		return -1;
+	if (br_u1(br)) {
+		rc = parse_vui(br, s.max_sub_layers_minus1);
+		if (rc < 0)
+			return rc;
+	}
+	rc = finish_parameter_set(br);
+	if (rc < 0)
+		return rc;
 
 	/* 派生量 (7.4.3.2.1) */
 	s.ctb_log2_size_y = (uint8_t)(s.log2_min_luma_coding_block_size_minus3 + 3 +
 				      s.log2_diff_max_min_luma_coding_block_size);
-	if (s.ctb_log2_size_y > 6)
+	if (s.ctb_log2_size_y < 4 || s.ctb_log2_size_y > 6)
 		return -1;
 	{
 		unsigned int ctb = 1u << s.ctb_log2_size_y;
@@ -584,10 +730,9 @@ static int parse_pps(struct hevc_parser *p, struct bitreader *br)
 		return -1;
 	q.log2_parallel_merge_level_minus2 = (uint8_t)v;
 	q.slice_segment_header_extension_present_flag = br_u1(br);
-	/* 后面是 pps_extension，不要 */
-
-	if (br_remaining(br) == 0)
-		return -1;
+	int rc = finish_parameter_set(br);
+	if (rc < 0)
+		return rc;
 
 	q.valid = true;
 	p->pps[q.pic_parameter_set_id] = q;
@@ -598,8 +743,11 @@ int hevc_parser_parse_param_nal(struct hevc_parser *p, const struct nalu *n)
 {
 	struct bitreader br;
 	unsigned int type = nalu_h265_type(n);
+	int rc = hevc_check_nal_header(n);
 
-	if (n->size < 3)		/* 2 字节 NAL 头 + 至少 1 字节负载 */
+	if (rc < 0)
+		return rc;
+	if (n->size < 3)
 		return -1;
 
 	/* 跳过 2 字节 NAL 头 */
@@ -611,7 +759,7 @@ int hevc_parser_parse_param_nal(struct hevc_parser *p, const struct nalu *n)
 	case HEVC_NAL_PPS:
 		return parse_pps(p, &br);
 	case HEVC_NAL_VPS:
-		return 0;	/* VPS 里没有我们要的东西 */
+		return parse_vps(p, &br);
 	default:
 		return -1;
 	}
@@ -634,19 +782,21 @@ int hevc_parser_parse_hvcc(struct hevc_parser *p, const uint8_t *data,
 	pos = 23;
 
 	for (i = 0; i < num_arrays; i++) {
-		unsigned int num_nalus, j;
+		unsigned int type, num_nalus, j;
 
 		/* array_completeness(1) reserved(1) NAL_unit_type(6) | numNalus(16) */
-		if (pos + 3 > size)
+		if (size - pos < 3)
 			return -1;
+		type = data[pos] & 0x3f;
 		num_nalus = ((unsigned int)data[pos + 1] << 8) | data[pos + 2];
 		pos += 3;
 
 		for (j = 0; j < num_nalus; j++) {
 			unsigned int nal_size;
 			struct nalu nal;
+			int rc;
 
-			if (pos + 2 > size)
+			if (size - pos < 2)
 				return -1;
 			nal_size = ((unsigned int)data[pos] << 8) | data[pos + 1];
 			pos += 2;
@@ -655,13 +805,21 @@ int hevc_parser_parse_hvcc(struct hevc_parser *p, const uint8_t *data,
 
 			nal.data = data + pos;
 			nal.size = nal_size;
-			/* VPS 返回 0、其余类型返回 -1 都不算致命：hvcC 里可能
-			 * 混着 SEI 之类，能认的认下就行 */
-			hevc_parser_parse_param_nal(p, &nal);
+			rc = hevc_check_nal_header(&nal);
+			if (rc < 0)
+				return rc;
+			if (nalu_h265_type(&nal) != type)
+				return -1;
+			if (type == HEVC_NAL_VPS || type == HEVC_NAL_SPS ||
+			    type == HEVC_NAL_PPS) {
+				rc = hevc_parser_parse_param_nal(p, &nal);
+				if (rc < 0)
+					return rc;
+			}
 			pos += nal_size;
 		}
 	}
-	return 0;
+	return pos == size ? 0 : -1;
 }
 
 /* ---- 7.3.6 slice segment header ---- */
@@ -676,9 +834,10 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 	uint32_t v;
 	int32_t sv;
 	unsigned int i;
+	int rc = hevc_check_nal_header(n);
 
-	if (n->size < 3)
-		return -1;
+	if (rc < 0)
+		return rc;
 
 	hevc_memzero(&h, sizeof(h));
 	h.nal_unit_type = (uint8_t)nalu_h265_type(n);
@@ -700,7 +859,7 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 	if (!pps)
 		return -1;
 	sps = hevc_parser_get_sps(p, pps->seq_parameter_set_id);
-	if (!sps)
+	if (!hevc_parser_has_vps(p, sps))
 		return -1;
 
 	if (!h.first_slice_segment_in_pic_flag) {
@@ -722,6 +881,8 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 		 */
 		h.header_bit_size = br_pos(&br) + 16;
 		h.n_emulation_prevention_bytes = br_epb_count(&br);
+		if (br.failed)
+			return -1;
 		*out = h;
 		return 0;
 	}
@@ -873,6 +1034,8 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 				h.num_long_term_pics; i++)
 			if (h.lt_used_by_curr_pic[i])
 				num_pic_total_curr++;
+		if (!num_pic_total_curr || num_pic_total_curr > sps->max_dec_pic_buffering_minus1)
+			return -1;
 
 		if (pps->lists_modification_present_flag &&
 		    num_pic_total_curr > 1) {
@@ -883,18 +1046,24 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 
 			h.rplm.ref_pic_list_modification_flag_l0 = br_u1(&br);
 			if (h.rplm.ref_pic_list_modification_flag_l0)
-				for (i = 0; i <= h.num_ref_idx_l0_active_minus1; i++)
+				for (i = 0; i <= h.num_ref_idx_l0_active_minus1; i++) {
 					h.rplm.list_entry_l0[i] =
 						(uint8_t)br_u(&br, bits);
+					if (h.rplm.list_entry_l0[i] >= num_pic_total_curr)
+						return -1;
+				}
 			if (h.slice_type == HEVC_SLICE_B) {
 				h.rplm.ref_pic_list_modification_flag_l1 =
 					br_u1(&br);
 				if (h.rplm.ref_pic_list_modification_flag_l1)
 					for (i = 0;
 					     i <= h.num_ref_idx_l1_active_minus1;
-					     i++)
+					     i++) {
 						h.rplm.list_entry_l1[i] =
 							(uint8_t)br_u(&br, bits);
+						if (h.rplm.list_entry_l1[i] >= num_pic_total_curr)
+							return -1;
+					}
 			}
 		}
 
@@ -913,7 +1082,8 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 			     h.num_ref_idx_l0_active_minus1 > 0) ||
 			    (!h.collocated_from_l0_flag &&
 			     h.num_ref_idx_l1_active_minus1 > 0)) {
-				if (!br_ue(&br, &v) || v > 14)
+				if (!br_ue(&br, &v) || v > (h.collocated_from_l0_flag ?
+					    h.num_ref_idx_l0_active_minus1 : h.num_ref_idx_l1_active_minus1))
 					return -1;
 				h.collocated_ref_idx = (uint8_t)v;
 			}
@@ -1104,7 +1274,7 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 			for (i = 0; i < h.num_entry_point_offsets; i++) {
 				uint32_t off;
 
-				if (!br_read(&br, &off, len_minus1 + 1))
+				if (!br_read(&br, &off, len_minus1 + 1) || off == UINT32_MAX)
 					return -1;
 				h.entry_point_offset[i] = off + 1;
 			}
@@ -1122,13 +1292,13 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 	 * byte_alignment(): 一个 1 位 + 若干 0 位补齐到字节边界。补完的位置就是
 	 * slice 数据的起点。
 	 */
-	if (!br_skip(&br, 1))
+	if (!br_u1(&br))
 		return -1;
 	while (!br_byte_aligned(&br))
-		if (!br_skip(&br, 1))
+		if (br_u1(&br))
 			return -1;
 
-	if (br_remaining(&br) == 0)
+	if (br.failed || br_remaining(&br) == 0)
 		return -1;
 
 	/*
@@ -1137,6 +1307,11 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 	 */
 	h.header_bit_size = br_pos(&br) + 16;
 	h.data_byte_offset = h.header_bit_size / 8;
+	uint64_t entry_bytes = 0;
+	for (i = 0; i < h.num_entry_point_offsets; i++)
+		entry_bytes += h.entry_point_offset[i];
+	if (entry_bytes >= n->size - h.data_byte_offset)
+		return -1;
 	h.n_emulation_prevention_bytes = br_epb_count(&br);
 
 	*out = h;
@@ -1145,18 +1320,18 @@ int hevc_parser_parse_slice(struct hevc_parser *p, const struct nalu *n,
 
 /* ---- 8.3.1 POC ---- */
 
-void hevc_parser_compute_poc(struct hevc_parser *p, struct hevc_slice_hdr *h)
+int hevc_parser_compute_poc(struct hevc_parser *p, struct hevc_slice_hdr *h)
 {
 	const struct hevc_sps *sps = hevc_parser_sps_for_slice(p, h);
-	int32_t max_poc_lsb, prev_lsb, prev_msb, msb = 0;
+	int32_t max_poc_lsb, prev_lsb;
+	int64_t prev_msb, msb;
 	unsigned int i, n_lt;
 	bool irap_no_rasl;
 
-	if (!sps) {
-		h->poc = 0;
-		return;
-	}
+	if (!sps)
+		return -1;
 	max_poc_lsb = 1 << (sps->log2_max_pic_order_cnt_lsb_minus4 + 4);
+	h->poc_lsb_mask = max_poc_lsb - 1;
 
 	/*
 	 * NoRaslOutputFlag：IDR/BLA 恒为 1，CRA 只在流首/断点后为 1。我们没有
@@ -1185,7 +1360,27 @@ void hevc_parser_compute_poc(struct hevc_parser *p, struct hevc_slice_hdr *h)
 		else
 			msb = prev_msb;
 
-		h->poc = msb + (int32_t)h->pic_order_cnt_lsb;
+		int64_t poc = msb + h->pic_order_cnt_lsb;
+		if (msb < INT32_MIN || msb > INT32_MAX || poc > INT32_MAX)
+			return -1;
+		h->poc = (int32_t)poc;
+	}
+
+	for (i = 0; i < h->rps.num_negative_pics; i++)
+		if ((int64_t)h->poc + h->rps.delta_poc_s0[i] < INT32_MIN)
+			return -1;
+	for (i = 0; i < h->rps.num_positive_pics; i++)
+		if ((int64_t)h->poc + h->rps.delta_poc_s1[i] > INT32_MAX)
+			return -1;
+	n_lt = (unsigned int)h->num_long_term_sps + h->num_long_term_pics;
+	for (i = 0; i < n_lt && i < HEVC_MAX_REFS; i++) {
+		int64_t poc = h->lt_poc_lsb[i];
+		if (h->lt_msb_present[i])
+			poc += ((int64_t)h->poc - (h->poc & h->poc_lsb_mask)) -
+				(int64_t)h->lt_msb_cycle[i] * max_poc_lsb;
+		if (poc < INT32_MIN || poc > INT32_MAX)
+			return -1;
+		h->lt_poc[i] = (int32_t)poc;
 	}
 
 	/*
@@ -1204,15 +1399,5 @@ void hevc_parser_compute_poc(struct hevc_parser *p, struct hevc_slice_hdr *h)
 		p->poc_seeded = true;
 	}
 
-	/* 长期参考的完整 POC (8.3.2)：msb 缺席时只按 lsb 匹配 */
-	n_lt = (unsigned int)h->num_long_term_sps + h->num_long_term_pics;
-	for (i = 0; i < n_lt && i < HEVC_MAX_REFS; i++) {
-		if (h->lt_msb_present[i])
-			h->lt_poc[i] = h->poc -
-				(int32_t)h->lt_msb_cycle[i] * max_poc_lsb -
-				(h->poc & (max_poc_lsb - 1)) +
-				(int32_t)h->lt_poc_lsb[i];
-		else
-			h->lt_poc[i] = (int32_t)h->lt_poc_lsb[i];
-	}
+	return 0;
 }

@@ -39,12 +39,13 @@ static unsigned int find_start_code(const uint8_t *buf, unsigned int size,
 {
 	unsigned int i;
 
-	for (i = from; i + 3 <= size; i++) {
+	for (i = from; size - i >= 3; i++) {
 		if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
-			if (i >= 1 && buf[i - 1] == 0)
+			if (i > from && buf[i - 1] == 0) {
 				*sc_len = 4;
-			else
-				*sc_len = 3;
+				return i - 1;
+			}
+			*sc_len = 3;
 			return i;
 		}
 	}
@@ -69,12 +70,10 @@ bool nalu_next_annexb(const uint8_t *buf, unsigned int size,
 		return false;
 
 	next = find_start_code(buf, size, nal_start, &next_sc_len);
-	/* A 4-byte start code's leading zero belongs to the trailing of the
-	 * previous NAL; trim it off. */
 	{
 		unsigned int nal_end = next;
-		if (next < size && next_sc_len == 4)
-			nal_end = next - 1;
+		while (nal_end > nal_start && buf[nal_end - 1] == 0)
+			nal_end--;
 
 		out->data = buf + nal_start;
 		out->size = nal_end - nal_start;
