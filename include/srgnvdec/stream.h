@@ -18,6 +18,8 @@ enum srgnvdec_stream_result {
 	SRGNVDEC_STREAM_AGAIN = 2,
 	SRGNVDEC_STREAM_ERROR = -1,
 	SRGNVDEC_STREAM_SOURCE_LOST = -2,
+	SRGNVDEC_STREAM_UNSUPPORTED = -3,
+	SRGNVDEC_STREAM_LIMIT = -4,
 };
 
 struct srgnvdec_stream_info {
@@ -34,6 +36,7 @@ struct srgnvdec_stream_info {
 	unsigned int max_au_size;
 	uint32_t frame_duration_us;
 	int64_t duration_us;
+	unsigned int mv_bytes_per_capture;
 };
 
 struct srgnvdec_stream_config {
@@ -43,15 +46,23 @@ struct srgnvdec_stream_config {
 	unsigned int output_buffers;
 	unsigned int output_buffer_size;
 	unsigned int slow_threshold_us;
+	/* Warm a bounded extent after sample 0 of the chosen NAND startup movie. */
+	bool prefetch_nand_startup;
 };
 
 struct srgnvdec_stream;
 
 typedef int (*srgnvdec_stream_wait_fn)(void *arg);
 
-/* open 只读容器与 codec 头，不开硬件；调用方可先按 info 安排内存预算。 */
+/* open 校验容器、参数集和首个图像的切片头，调用方可在打开硬件前安排内存预算。 */
 int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
 			 const struct srgnvdec_stream_info **info);
+/* D1s 4 KiB 页。包含 Cedrus 延迟申请的 MV 表与工作区。单次 G2D 翻转的
+ * 输出池计入 pp_buffers，直出传 0。仅估算 DMA 分配量。 */
+int srgnvdec_d1s_estimate_dma_bytes(const struct srgnvdec_stream_info *info,
+			      unsigned int capture_buffers, unsigned int output_buffers,
+			      unsigned int output_buffer_size, unsigned int pp_buffers,
+			      uint64_t *bytes);
 /* start 才申请 V4L2 buffer；video_path/media_path 同时为空时自动探测 cedrus。 */
 int srgnvdec_stream_start(struct srgnvdec_stream *stream,
 			  const struct srgnvdec_stream_config *config);

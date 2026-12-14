@@ -310,11 +310,11 @@ static int host_check_h265(struct mp4_demux *m)
 				vcl_count++;
 				if (have)
 					continue;
-				if (hevc_parser_parse_slice(&p, &n, &hdr) < 0) {
+				if (hevc_parser_parse_slice(&p, &n, &hdr) < 0 ||
+				    hevc_parser_compute_poc(&p, &hdr) < 0) {
 					printf("  [%u] slice parse failed\n", i);
 					break;
 				}
-				hevc_parser_compute_poc(&p, &hdr);
 				have = true;
 			}
 		}

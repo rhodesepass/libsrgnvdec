@@ -1,4 +1,5 @@
 #include "stream.h"
+#include "startup_prefetch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,12 @@ struct srgnvdec_stream {
 	struct vdec_ctx vdec;
 	bool decoder_open;
 	bool live;
+	unsigned int h264_log2_frame_num_minus4;
+	bool first_sample_cached;
+	bool need_random_access;
+	struct startup_prefetch prefetch;
+	unsigned int startup_prefix;
+	unsigned int startup_decoded;
 	/* 交给显示路径、尚未回流的解码槽位。reset 时这些槽位必须继续占位。
 	 * PP 开启时 lock/unlock 在 frame_acquire 里背靠背调用(旋转是同步的,
 	 * 解码槽位当场归还),掩码自然恒为 0,不必为两条路径分叉。 */
@@ -47,8 +54,8 @@ static int h264_display_size(const struct h264_sps *sps,
 {
 	unsigned int crop_unit_x = 1;
 	unsigned int crop_unit_y = 1;
-	unsigned int crop_x;
-	unsigned int crop_y;
+	uint64_t crop_x;
+	uint64_t crop_y;
 
 	*display_width = coded_width;
 	*display_height = coded_height;
@@ -61,9 +68,9 @@ static int h264_display_size(const struct h264_sps *sps,
 		if (sps->chroma_format_idc == 1)
 			crop_unit_y = 2;
 	}
-	crop_x = (sps->frame_crop_left_offset + sps->frame_crop_right_offset) *
+	crop_x = ((uint64_t)sps->frame_crop_left_offset + sps->frame_crop_right_offset) *
 		 crop_unit_x;
-	crop_y = (sps->frame_crop_top_offset + sps->frame_crop_bottom_offset) *
+	crop_y = ((uint64_t)sps->frame_crop_top_offset + sps->frame_crop_bottom_offset) *
 		 crop_unit_y;
 	if (crop_x >= coded_width || crop_y >= coded_height)
 		return -1;
@@ -73,88 +80,215 @@ static int h264_display_size(const struct h264_sps *sps,
 	return 0;
 }
 
-static int stream_open_h264(struct srgnvdec_stream *s)
+static bool cedrus_dimensions(unsigned int w, unsigned int h)
 {
-	const struct h264_sps *sps = NULL;
-	unsigned int i;
+	return w >= 16 && w <= 4096 && h >= 16 && h <= 2304;
+}
 
-	h264_parser_init(&s->h264_parser);
-	if (h264_parser_parse_avcc(&s->h264_parser, s->demux.extradata,
-				   s->demux.extradata_size) < 0) {
-		fprintf(stderr, "srgnvdec: invalid avcC\n");
+static uint64_t align_up(uint64_t size, unsigned int alignment)
+{
+	return (size + alignment - 1) / alignment * alignment;
+}
+
+int srgnvdec_d1s_estimate_dma_bytes(const struct srgnvdec_stream_info *info,
+			      unsigned int capture_buffers, unsigned int output_buffers,
+			      unsigned int output_buffer_size, unsigned int pp_buffers,
+			      uint64_t *bytes)
+{
+	uint64_t w, h, picture, fixed;
+
+	if (!info || !bytes || !cedrus_dimensions(info->coded_width, info->coded_height) ||
+	    !info->mv_bytes_per_capture || !capture_buffers || capture_buffers > VDEC_MAX_CAP_BUFS ||
+	    !output_buffers || output_buffers > VDEC_MAX_OUT_BUFS || !output_buffer_size ||
+	    pp_buffers > VDEC_PP_MAX_FRAMES)
+		return -1;
+	w = info->coded_width;
+	h = info->coded_height;
+	picture = align_up(align_up(w, 32) * align_up(h, 32) * 3 / 2, 4096);
+	if (info->codec == SRGNVDEC_STREAM_CODEC_H264) {
+		/* cedrus_h264_start(): 18 个硬件槽位及邻居信息。 */
+		uint64_t pic_info = 18 * (w > 2048 ? 16384 : 4096) + h * 128;
+		fixed = align_up(pic_info > 130 * 1024 ? pic_info : 130 * 1024, 4096) +
+			32 * 1024;
+		if (w > 2048)
+			fixed += align_up(align_up(w, 32) * 12, 4096) +
+				 align_up(align_up(w, 64) * 10, 4096);
+	} else if (info->codec == SRGNVDEC_STREAM_CODEC_H265) {
+		fixed = align_up(794 * 1024, 4096) + 4096;
+	} else {
 		return -1;
 	}
-	for (i = 0; i < 32 && !sps; i++)
-		sps = h264_parser_get_sps(&s->h264_parser, i);
-	if (!sps || !sps->frame_mbs_only_flag) {
-		fprintf(stderr, "srgnvdec: missing SPS or interlaced H.264\n");
-		return -1;
+	*bytes = fixed + (capture_buffers + pp_buffers) * picture +
+		capture_buffers * align_up(info->mv_bytes_per_capture, 4096) +
+		output_buffers * align_up(output_buffer_size, 4096);
+	return 0;
+}
+
+static int h264_info(const struct h264_sps *sps, struct srgnvdec_stream_info *info)
+{
+	if (!sps)
+		return SRGNVDEC_STREAM_ERROR;
+	if (!sps->frame_mbs_only_flag || sps->chroma_format_idc != 1 ||
+	    sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8 ||
+	    sps->qpprime_y_zero_transform_bypass_flag ||
+	    (sps->profile_idc != 66 && sps->profile_idc != 77 && sps->profile_idc != 100)) {
+		fprintf(stderr, "srgnvdec: H.264 requires progressive 8-bit 4:2:0 Baseline/Main/High\n");
+		return SRGNVDEC_STREAM_UNSUPPORTED;
 	}
 
-	s->info.codec = SRGNVDEC_STREAM_CODEC_H264;
-	s->info.coded_width = (sps->pic_width_in_mbs_minus1 + 1) * 16;
-	s->info.coded_height = (sps->pic_height_in_map_units_minus1 + 1) * 16;
-	if (h264_display_size(sps, s->info.coded_width, s->info.coded_height,
-			      &s->info.display_width,
-			      &s->info.display_height) < 0) {
+	info->codec = SRGNVDEC_STREAM_CODEC_H264;
+	info->coded_width = (sps->pic_width_in_mbs_minus1 + 1) * 16;
+	info->coded_height = (sps->pic_height_in_map_units_minus1 + 1) * 16;
+	if (!cedrus_dimensions(info->coded_width, info->coded_height))
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	if (h264_display_size(sps, info->coded_width, info->coded_height,
+			      &info->display_width, &info->display_height) < 0) {
 		fprintf(stderr, "srgnvdec: invalid H.264 crop\n");
 		return -1;
 	}
+	if (sps->frame_crop_left_offset || sps->frame_crop_top_offset)
+		return SRGNVDEC_STREAM_UNSUPPORTED; /* 当前显示路径从左上角取图 */
 
-	s->info.max_ref_frames = sps->max_num_ref_frames ?
+	info->mv_bytes_per_capture = (info->coded_width / 16) * (info->coded_height / 16) *
+		(sps->direct_8x8_inference_flag ? 32 : 64);
+	info->max_ref_frames = sps->max_num_ref_frames ?
 				 sps->max_num_ref_frames : 1;
 	if (sps->vui_reorder_valid) {
-		s->info.reorder_depth = sps->vui_max_num_reorder_frames;
-		s->info.capture_buffers = sps->vui_max_dec_frame_buffering + 4;
+		info->reorder_depth = sps->vui_max_num_reorder_frames;
+		info->capture_buffers = sps->vui_max_dec_frame_buffering + 4;
+		info->capture_floor = sps->vui_max_dec_frame_buffering + 3;
 	} else {
-		s->info.reorder_depth = s->info.max_ref_frames <
+		info->reorder_depth = info->max_ref_frames <
 			SRGNVDEC_FALLBACK_REORDER_DEPTH ?
-			SRGNVDEC_FALLBACK_REORDER_DEPTH : s->info.max_ref_frames;
-		s->info.capture_buffers = s->info.max_ref_frames +
-			s->info.reorder_depth + 3;
+			SRGNVDEC_FALLBACK_REORDER_DEPTH : info->max_ref_frames;
+		/* 逐行 H.264 的 DPB 至多 16 幅，参考与重排共用这份空间。 */
+		unsigned int dpb = info->max_ref_frames + info->reorder_depth;
+		info->capture_buffers = (dpb > 16 ? 16 : dpb) + 3;
+		info->capture_floor = info->capture_buffers;
 	}
-	s->info.capture_floor = 5;
+	if (info->capture_floor < 5)
+		info->capture_floor = 5;
+	return 0;
+}
+
+static int stream_open_h264(struct srgnvdec_stream *s)
+{
+	h264_parser_init(&s->h264_parser);
+	s->info.codec = SRGNVDEC_STREAM_CODEC_H264;
+	return h264_parser_parse_avcc(&s->h264_parser, s->demux.extradata,
+				      s->demux.extradata_size);
+}
+
+static int check_active_info(const struct srgnvdec_stream_info *session,
+			     const struct srgnvdec_stream_info *active)
+{
+	if (session->coded_width != active->coded_width || session->coded_height != active->coded_height ||
+	    session->display_width != active->display_width || session->display_height != active->display_height ||
+	    session->mv_bytes_per_capture != active->mv_bytes_per_capture ||
+	    session->max_ref_frames != active->max_ref_frames || session->reorder_depth != active->reorder_depth ||
+	    session->capture_buffers != active->capture_buffers) {
+		fprintf(stderr, "srgnvdec: SPS changed decoder geometry or DPB requirements\n");
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	}
 	return 0;
 }
 
 #if SRGNVDEC_HAVE_H265
-static int stream_open_h265(struct srgnvdec_stream *s, const uint8_t *hvcc,
-			    unsigned int size)
+static int check_tile_axis(unsigned int ctbs, unsigned int count, bool uniform,
+			   const uint8_t *sizes_minus1)
 {
-	const struct hevc_sps *sps = NULL;
-	unsigned int i;
-
-	hevc_parser_init(&s->hevc_parser);
-	if (hevc_parser_parse_hvcc(&s->hevc_parser, hvcc, size) < 0) {
-		fprintf(stderr, "srgnvdec: invalid hvcC\n");
-		return -1;
+	if (count > ctbs)
+		return SRGNVDEC_STREAM_ERROR;
+	if (uniform)
+		return (ctbs + count - 1) / count <= 256 ? 0 : SRGNVDEC_STREAM_UNSUPPORTED;
+	for (unsigned int i = 0; i + 1 < count; i++) {
+		unsigned int used = (unsigned int)sizes_minus1[i] + 1;
+		if (used >= ctbs)
+			return SRGNVDEC_STREAM_ERROR;
+		ctbs -= used;
 	}
-	for (i = 0; i < HEVC_MAX_SPS_COUNT && !sps; i++)
-		sps = hevc_parser_get_sps(&s->hevc_parser, (int)i);
+	return ctbs <= 256 ? 0 : SRGNVDEC_STREAM_UNSUPPORTED;
+}
+
+static int check_hevc_picture(const struct hevc_sps *sps, const struct hevc_pps *pps,
+			      const struct hevc_slice_hdr *slice)
+{
+	unsigned int cols = pps->num_tile_columns_minus1 + 1;
+	unsigned int rows = pps->num_tile_rows_minus1 + 1;
+	if (pps->pps_scaling_list_data_present_flag ||
+	    (pps->tiles_enabled_flag && pps->entropy_coding_sync_enabled_flag))
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	if (slice->nuh_temporal_id_plus1 > sps->max_sub_layers_minus1 + 1)
+		return SRGNVDEC_STREAM_ERROR;
+	if (!(pps->tiles_enabled_flag || pps->entropy_coding_sync_enabled_flag))
+		return 0;
+
+	/* Cedrus 的 tile 宽高控制只有 8 位。WPP 也走同一条按 CTB 定位的路径。 */
+	bool uniform = !pps->tiles_enabled_flag || pps->uniform_spacing_flag;
+	int rc = check_tile_axis(sps->pic_width_in_ctbs_y, cols, uniform, pps->column_width_minus1);
+	if (rc < 0)
+		return rc;
+	rc = check_tile_axis(sps->pic_height_in_ctbs_y, rows, uniform, pps->row_height_minus1);
+	if (rc < 0)
+		return rc;
+	unsigned int substreams = pps->tiles_enabled_flag ? cols * rows : sps->pic_height_in_ctbs_y;
+	return slice->num_entry_point_offsets < substreams ? 0 : SRGNVDEC_STREAM_ERROR;
+}
+
+static int hevc_info(const struct hevc_sps *sps, struct srgnvdec_stream_info *info)
+{
 	if (!sps) {
 		fprintf(stderr, "srgnvdec: missing HEVC SPS\n");
 		return -1;
 	}
 	if (sps->scaling_list_enabled_flag) {
 		fprintf(stderr, "srgnvdec: HEVC scaling lists are unsupported\n");
-		return -1;
+		return SRGNVDEC_STREAM_UNSUPPORTED;
 	}
-	if (sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8) {
-		fprintf(stderr, "srgnvdec: only 8-bit HEVC is supported\n");
-		return -1;
+	if (sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8 ||
+	    sps->chroma_format_idc != 1) {
+		fprintf(stderr, "srgnvdec: only 8-bit 4:2:0 HEVC is supported\n");
+		return SRGNVDEC_STREAM_UNSUPPORTED;
 	}
 
-	s->info.codec = SRGNVDEC_STREAM_CODEC_H265;
-	s->info.coded_width = sps->pic_width_in_luma_samples;
-	s->info.coded_height = sps->pic_height_in_luma_samples;
-	hevc_sps_crop(sps, &s->info.display_width, &s->info.display_height);
-	s->info.max_ref_frames = sps->max_dec_pic_buffering_minus1 + 1;
-	s->info.reorder_depth = sps->max_num_reorder_pics;
-	s->info.capture_buffers = s->info.max_ref_frames + 4;
-	s->info.capture_floor = s->info.max_ref_frames + 2;
-	if (s->info.capture_floor < 5)
-		s->info.capture_floor = 5;
+	info->codec = SRGNVDEC_STREAM_CODEC_H265;
+	info->coded_width = sps->pic_width_in_luma_samples;
+	info->coded_height = sps->pic_height_in_luma_samples;
+	if (!cedrus_dimensions(info->coded_width, info->coded_height))
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	if (((uint64_t)sps->conf_win_left_offset + sps->conf_win_right_offset) * 2 >= info->coded_width ||
+	    ((uint64_t)sps->conf_win_top_offset + sps->conf_win_bottom_offset) * 2 >= info->coded_height)
+		return SRGNVDEC_STREAM_ERROR;
+	if (sps->conf_win_left_offset || sps->conf_win_top_offset)
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	hevc_sps_crop(sps, &info->display_width, &info->display_height);
+	info->mv_bytes_per_capture = sps->pic_size_in_ctbs_y * 160 + 1024;
+	info->max_ref_frames = sps->max_dec_pic_buffering_minus1 + 1;
+	info->reorder_depth = sps->max_num_reorder_pics;
+	info->capture_buffers = info->max_ref_frames + 4;
+	info->capture_floor = info->max_ref_frames + 2;
+	if (info->capture_floor < 5)
+		info->capture_floor = 5;
 	return 0;
+}
+
+static int stream_open_h265(struct srgnvdec_stream *s, const uint8_t *hvcc,
+			    unsigned int size)
+{
+	hevc_parser_init(&s->hevc_parser);
+	s->info.codec = SRGNVDEC_STREAM_CODEC_H265;
+	int rc = hevc_parser_parse_hvcc(&s->hevc_parser, hvcc, size);
+	if (rc < 0 || !s->live)
+		return rc;
+	for (unsigned int i = 0; i < HEVC_MAX_SPS_COUNT; i++) {
+		const struct hevc_sps *sps = hevc_parser_get_sps(&s->hevc_parser, i);
+		if (sps) {
+			if (!hevc_parser_has_vps(&s->hevc_parser, sps))
+				return SRGNVDEC_STREAM_ERROR;
+			return hevc_info(sps, &s->info);
+		}
+	}
+	return SRGNVDEC_STREAM_ERROR;
 }
 
 int srgnvdec_stream_open_hevc_live(struct srgnvdec_stream **out,
@@ -169,14 +303,18 @@ int srgnvdec_stream_open_hevc_live(struct srgnvdec_stream **out,
 	s->demux.fd = -1;
 	s->demux.nal_length_size = (hvcc[21] & 3) + 1;
 	s->live = true;
-	if (stream_open_h265(s, hvcc, size) < 0) {
+	int rc = stream_open_h265(s, hvcc, size);
+	if (rc < 0) {
 		free(s);
 		*out = NULL;
-		return -1;
+		return rc;
 	}
 	return 0;
 }
 #endif
+
+static int handle_au(struct srgnvdec_stream *s, const uint8_t *au,
+		     unsigned int size, srgnvdec_stream_wait_fn wait_fn, void *wait_arg);
 
 int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
 			 const struct srgnvdec_stream_info **info)
@@ -193,8 +331,12 @@ int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
 	s = calloc(1, sizeof(*s));
 	if (!s)
 		return -1;
-	if (mp4_open(&s->demux, path) < 0)
+	rc = mp4_open(&s->demux, path);
+	if (rc < 0) {
+		rc = rc == MP4_ERR_LIMIT ? SRGNVDEC_STREAM_LIMIT : SRGNVDEC_STREAM_ERROR;
 		goto error;
+	}
+	rc = SRGNVDEC_STREAM_UNSUPPORTED;
 
 	if (s->demux.codec == MP4_CODEC_H264)
 		rc = stream_open_h264(s);
@@ -209,11 +351,25 @@ int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
 	if (rc < 0)
 		goto error;
 
+	const uint8_t *au;
+	uint32_t size;
+	rc = mp4_read_sample(&s->demux, 0, &au, &size);
+	if (rc != MP4_OK) {
+		rc = rc == MP4_ERR_IO ? SRGNVDEC_STREAM_SOURCE_LOST : SRGNVDEC_STREAM_ERROR;
+		goto error;
+	}
+	s->need_random_access = true;
+	rc = handle_au(s, au, size, NULL, NULL);
+	if (rc < 0)
+		goto error;
+	s->first_sample_cached = true;
 	s->info.sample_count = s->demux.samples_count;
 	s->info.max_au_size = s->demux.max_sample_size;
 	s->info.frame_duration_us = s->demux.frame_duration_us ?
 				    s->demux.frame_duration_us : 33333;
 	s->info.duration_us = s->demux.duration_us;
+	if (s->info.reorder_depth)
+		s->startup_prefix = mp4_startup_ordered_prefix(&s->demux);
 	*stream = s;
 	if (info)
 		*info = &s->info;
@@ -222,7 +378,7 @@ int srgnvdec_stream_open(struct srgnvdec_stream **stream, const char *path,
 error:
 	mp4_close(&s->demux);
 	free(s);
-	return -1;
+	return rc;
 }
 
 int srgnvdec_stream_start(struct srgnvdec_stream *s,
@@ -237,10 +393,12 @@ int srgnvdec_stream_start(struct srgnvdec_stream *s,
 	if (!s || !config || s->decoder_open || !config->capture_buffers ||
 	    !config->output_buffers || !config->output_buffer_size)
 		return -1;
+	if (config->capture_buffers < s->info.capture_floor)
+		return SRGNVDEC_STREAM_LIMIT;
 	if (s->info.max_au_size > config->output_buffer_size) {
 		fprintf(stderr, "srgnvdec: max AU %u exceeds output buffer %u\n",
 			s->info.max_au_size, config->output_buffer_size);
-		return -1;
+		return SRGNVDEC_STREAM_LIMIT;
 	}
 
 	video = config->video_path;
@@ -269,15 +427,10 @@ int srgnvdec_stream_start(struct srgnvdec_stream *s,
 		return -1;
 	s->vdec.slow_threshold_us = config->slow_threshold_us;
 	s->decoder_open = true;
+	s->prefetch.armed = config->prefetch_nand_startup && !s->live;
 
 	if (s->info.codec == SRGNVDEC_STREAM_CODEC_H264) {
-		const struct h264_sps *sps = NULL;
-		unsigned int max_frame_num;
-		unsigned int i;
-
-		for (i = 0; i < 32 && !sps; i++)
-			sps = h264_parser_get_sps(&s->h264_parser, i);
-		max_frame_num = 1U << (sps->log2_max_frame_num_minus4 + 4);
+		unsigned int max_frame_num = 1U << (s->h264_log2_frame_num_minus4 + 4);
 		h264_dpb_init(&s->h264_dpb, config->capture_buffers,
 			      s->info.max_ref_frames, max_frame_num,
 			      s->info.reorder_depth);
@@ -295,6 +448,7 @@ void srgnvdec_stream_close(struct srgnvdec_stream *s)
 {
 	if (!s)
 		return;
+	startup_prefetch_stop(&s->prefetch);
 	if (s->decoder_open)
 		vdec_close(&s->vdec);
 	mp4_close(&s->demux);
@@ -318,6 +472,9 @@ int srgnvdec_stream_reset(struct srgnvdec_stream *s)
 {
 	if (!s || !s->decoder_open)
 		return -1;
+	startup_prefetch_stop(&s->prefetch);
+	s->startup_prefix = 0;
+	s->need_random_access = !s->live;
 
 	/* 参考链从零重建,POC 基准跟着清 —— 但参数集要留:avcC/hvcC 不重解。 */
 	if (s->info.codec == SRGNVDEC_STREAM_CODEC_H264) {
@@ -421,7 +578,6 @@ static int decode_h264(struct srgnvdec_stream *s, const uint8_t *au,
 		       void *wait_arg)
 {
 	unsigned int cursor = 0;
-	unsigned int vcl_count = 0;
 	struct nalu n;
 	struct nalu vcl = { 0 };
 	struct h264_slice_hdr hdr;
@@ -436,25 +592,51 @@ static int decode_h264(struct srgnvdec_stream *s, const uint8_t *au,
 					 &cursor, &n)) {
 		unsigned int type = nalu_h264_type(&n);
 
+		if ((n.size < 2 && type != 10 && type != 11) || (n.data[0] & 0x80) || !type)
+			return SRGNVDEC_STREAM_ERROR;
 		if (type == H264_NAL_SPS || type == H264_NAL_PPS) {
-			h264_parser_parse_param_nal(&s->h264_parser, &n);
-		} else if (type == H264_NAL_SLICE || type == H264_NAL_IDR) {
-			vcl_count++;
 			if (have_hdr)
-				continue;
+				return SRGNVDEC_STREAM_ERROR;
+			int rc = h264_parser_parse_param_nal(&s->h264_parser, &n);
+			if (rc < 0)
+				return rc;
+		} else if (type == H264_NAL_SLICE || type == H264_NAL_IDR) {
+			if (have_hdr)
+				return SRGNVDEC_STREAM_UNSUPPORTED;
 			if (h264_parser_parse_slice(&s->h264_parser, &n, &hdr) < 0)
 				return SRGNVDEC_STREAM_ERROR;
-			h264_parser_compute_poc(&s->h264_parser, &hdr, &poc);
+			if (hdr.first_mb_in_slice || hdr.slice_type % 5 > H264_SLICE_I)
+				return SRGNVDEC_STREAM_UNSUPPORTED;
 			vcl = n;
 			have_hdr = true;
-		}
+		} else if (type < H264_NAL_SEI || type > 12)
+			return SRGNVDEC_STREAM_UNSUPPORTED;
 	}
-	if (!have_hdr)
-		return SRGNVDEC_STREAM_SKIP;
-	if (vcl_count > 1) {
-		fprintf(stderr, "srgnvdec: H.264 AU has %u slices\n", vcl_count);
+	if (!au_size || cursor != au_size)
 		return SRGNVDEC_STREAM_ERROR;
+	if (!have_hdr)
+		return SRGNVDEC_STREAM_ERROR;
+	const struct h264_pps *pps = h264_parser_get_pps(&s->h264_parser, hdr.pic_parameter_set_id);
+	const struct h264_sps *sps = h264_parser_get_sps(&s->h264_parser, pps->seq_parameter_set_id);
+	struct srgnvdec_stream_info active = { 0 };
+	int rc = h264_info(sps, &active);
+	if (rc < 0)
+		return rc;
+	if (hdr.idr && (hdr.slice_type % 5 != H264_SLICE_I || !hdr.nal_ref_idc))
+		return SRGNVDEC_STREAM_ERROR;
+	if (s->need_random_access && !hdr.idr &&
+	    (hdr.slice_type % 5 != H264_SLICE_I || !s->demux.samples[s->decoding_sample].sync))
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	if (!s->info.coded_width) {
+		s->info = active;
+		s->h264_log2_frame_num_minus4 = sps->log2_max_frame_num_minus4;
 	}
+	if (check_active_info(&s->info, &active) < 0 ||
+	    sps->log2_max_frame_num_minus4 != s->h264_log2_frame_num_minus4)
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	if (!s->decoder_open)
+		return SRGNVDEC_STREAM_OK;
+	h264_parser_compute_poc(&s->h264_parser, &hdr, &poc);
 	if (h264_parser_fill_controls(&s->h264_parser, &hdr, &poc, &ctrl) < 0)
 		return SRGNVDEC_STREAM_ERROR;
 
@@ -484,7 +666,6 @@ static int decode_h265(struct srgnvdec_stream *s, const uint8_t *au,
 		       void *wait_arg)
 {
 	unsigned int cursor = 0;
-	unsigned int vcl_count = 0;
 	struct nalu n;
 	struct nalu vcl = { 0 };
 	struct hevc_slice_hdr hdr;
@@ -500,30 +681,59 @@ static int decode_h265(struct srgnvdec_stream *s, const uint8_t *au,
 					 &cursor, &n)) {
 		unsigned int type = nalu_h265_type(&n);
 
+		int header_rc = hevc_check_nal_header(&n);
+		if (header_rc < 0)
+			return header_rc;
+		if (n.size < 3 && type != HEVC_NAL_EOS && type != HEVC_NAL_EOB)
+			return SRGNVDEC_STREAM_ERROR;
 		if (type == HEVC_NAL_VPS || type == HEVC_NAL_SPS ||
 		    type == HEVC_NAL_PPS) {
-			hevc_parser_parse_param_nal(&s->hevc_parser, &n);
-		} else if (hevc_nal_is_vcl(type)) {
-			vcl_count++;
 			if (have_hdr)
-				continue;
+				return SRGNVDEC_STREAM_ERROR;
+			int rc = hevc_parser_parse_param_nal(&s->hevc_parser, &n);
+			if (rc < 0)
+				return rc;
+		} else if (hevc_nal_is_vcl(type)) {
+			if ((type > HEVC_NAL_RASL_R && type < HEVC_NAL_BLA_W_LP) || type > HEVC_NAL_CRA_NUT)
+				return SRGNVDEC_STREAM_UNSUPPORTED;
+			if (have_hdr)
+				return SRGNVDEC_STREAM_UNSUPPORTED;
 			if (hevc_parser_parse_slice(&s->hevc_parser, &n, &hdr) < 0)
 				return SRGNVDEC_STREAM_ERROR;
-			hevc_parser_compute_poc(&s->hevc_parser, &hdr);
+			if (!hdr.first_slice_segment_in_pic_flag)
+				return SRGNVDEC_STREAM_UNSUPPORTED;
 			vcl = n;
 			have_hdr = true;
-		}
+		} else if (type > HEVC_NAL_SEI_SUFFIX)
+			return SRGNVDEC_STREAM_UNSUPPORTED;
 	}
-	if (!have_hdr)
-		return SRGNVDEC_STREAM_SKIP;
-	if (vcl_count > 1) {
-		fprintf(stderr, "srgnvdec: HEVC AU has %u slices\n", vcl_count);
+	if (!au_size || cursor != au_size)
 		return SRGNVDEC_STREAM_ERROR;
-	}
+	if (!have_hdr)
+		return s->live ? SRGNVDEC_STREAM_SKIP : SRGNVDEC_STREAM_ERROR;
 
 	sps = hevc_parser_sps_for_slice(&s->hevc_parser, &hdr);
 	pps = hevc_parser_get_pps(&s->hevc_parser, hdr.pic_parameter_set_id);
 	if (!sps || !pps)
+		return SRGNVDEC_STREAM_ERROR;
+	struct srgnvdec_stream_info active = { 0 };
+	int rc = hevc_info(sps, &active);
+	if (rc < 0)
+		return rc;
+	rc = check_hevc_picture(sps, pps, &hdr);
+	if (rc < 0)
+		return rc;
+	if (hevc_nal_is_irap(hdr.nal_unit_type) && hdr.slice_type != HEVC_SLICE_I)
+		return SRGNVDEC_STREAM_ERROR;
+	if (s->need_random_access && !hevc_nal_is_irap(hdr.nal_unit_type))
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	if (!s->info.coded_width)
+		s->info = active;
+	if (check_active_info(&s->info, &active) < 0)
+		return SRGNVDEC_STREAM_UNSUPPORTED;
+	if (!s->decoder_open)
+		return SRGNVDEC_STREAM_OK;
+	if (hevc_parser_compute_poc(&s->hevc_parser, &hdr) < 0)
 		return SRGNVDEC_STREAM_ERROR;
 	while ((slot = hevc_dpb_begin_frame(&s->hevc_dpb, &hdr, &ts)) < 0) {
 		int rc = wait_for_slot(wait_fn, wait_arg);
@@ -547,6 +757,8 @@ static int decode_h265(struct srgnvdec_stream *s, const uint8_t *au,
 		return SRGNVDEC_STREAM_ERROR;
 	}
 	hevc_dpb_end_frame(&s->hevc_dpb, &hdr);
+	if (!hdr.pic_output_flag)
+		s->startup_prefix = 0;
 	frame_timing(s, slot);
 	return SRGNVDEC_STREAM_OK;
 }
@@ -560,6 +772,18 @@ int srgnvdec_stream_decode_hevc_au(struct srgnvdec_stream *s,
 }
 #endif
 
+static int handle_au(struct srgnvdec_stream *s, const uint8_t *au,
+		     unsigned int size, srgnvdec_stream_wait_fn wait_fn, void *wait_arg)
+{
+	if (s->info.codec == SRGNVDEC_STREAM_CODEC_H264)
+		return decode_h264(s, au, size, wait_fn, wait_arg);
+#if SRGNVDEC_HAVE_H265
+	return decode_h265(s, au, size, wait_fn, wait_arg);
+#else
+	return SRGNVDEC_STREAM_UNSUPPORTED;
+#endif
+}
+
 int srgnvdec_stream_decode_sample(struct srgnvdec_stream *s,
 				  unsigned int sample_index,
 				  srgnvdec_stream_wait_fn wait_fn,
@@ -571,26 +795,44 @@ int srgnvdec_stream_decode_sample(struct srgnvdec_stream *s,
 
 	if (!s || !s->decoder_open)
 		return SRGNVDEC_STREAM_ERROR;
-	rc = mp4_read_sample(&s->demux, sample_index, &au, &size);
-	if (rc == MP4_ERR_IO)
-		return SRGNVDEC_STREAM_SOURCE_LOST;
-	if (rc != MP4_OK || !au)
-		return SRGNVDEC_STREAM_ERROR;
+	if (s->prefetch.joinable && sample_index != s->decoding_sample + 1)
+		startup_prefetch_stop(&s->prefetch);
+	if (s->first_sample_cached && !sample_index) {
+		au = s->demux.sample_buf;
+		size = s->demux.samples[0].size;
+		rc = MP4_OK;
+	} else {
+		rc = mp4_read_sample(&s->demux, sample_index, &au, &size);
+	}
+	s->first_sample_cached = false;
+	if (rc != MP4_OK || !au) {
+		startup_prefetch_stop(&s->prefetch);
+		return rc == MP4_ERR_IO ? SRGNVDEC_STREAM_SOURCE_LOST : SRGNVDEC_STREAM_ERROR;
+	}
+	if (s->prefetch.armed || s->prefetch.joinable)
+		startup_prefetch_after_read(&s->prefetch, &s->demux, sample_index);
 	s->decoding_sample = sample_index;
+	if (sample_index >= s->startup_prefix || sample_index != s->startup_decoded)
+		s->startup_prefix = 0;
 
-	if (s->info.codec == SRGNVDEC_STREAM_CODEC_H264)
-		return decode_h264(s, au, size, wait_fn, wait_arg);
-#if SRGNVDEC_HAVE_H265
-	return decode_h265(s, au, size, wait_fn, wait_arg);
-#else
-	return SRGNVDEC_STREAM_ERROR;
-#endif
+	rc = handle_au(s, au, size, wait_fn, wait_arg);
+	if (rc == SRGNVDEC_STREAM_OK)
+		s->need_random_access = false;
+	if (rc != SRGNVDEC_STREAM_OK)
+		s->startup_prefix = 0;
+	else if (s->startup_prefix)
+		s->startup_decoded++;
+	if (rc < 0)
+		startup_prefetch_stop(&s->prefetch);
+	return rc;
 }
 
 int srgnvdec_stream_next_output(struct srgnvdec_stream *s, bool flush)
 {
 	if (!s)
 		return -1;
+	/* 这里的 flush 只跳过显示水位；参考帧和借给 DRM 的槽位仍由 DPB 管理。 */
+	flush = flush || s->startup_prefix;
 	if (s->info.codec == SRGNVDEC_STREAM_CODEC_H264)
 		return h264_dpb_next_output(&s->h264_dpb, flush);
 #if SRGNVDEC_HAVE_H265

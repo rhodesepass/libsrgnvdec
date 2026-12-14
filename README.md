@@ -67,8 +67,9 @@ open(path) ──> 读取 info、安排内存预算 ──> start(config)
 
 ### 打开与 buffer 预算
 
-`srgnvdec_stream_open()` 只读取 MP4 sample table、`avcC`/`hvcC` 和参数集，不开
-V4L2 设备，也不申请 CMA。返回的 `info` 指针由 stream 持有，`close()` 后失效。
+`srgnvdec_stream_open()` 读取 MP4 样本表、配置记录及首幅图像的切片头。返回的
+`info` 使用首幅图像实际引用的 SPS，指针由 stream 持有，`close()` 后失效。
+首样本暂存在解封装缓冲区，播放时可直接使用。后续样本在每次提交给硬件前检查。
 
 | 字段 | 含义与用法 |
 |---|---|
@@ -77,7 +78,7 @@ V4L2 设备，也不申请 CMA。返回的 `info` 指针由 stream 持有，`clo
 | `max_ref_frames` | codec 参数集声明的最大参考帧数 |
 | `reorder_depth` | DPB 可能押住的显示重排深度 |
 | `capture_buffers` | 库给出的推荐 CAPTURE 数，通常直接作为 start 配置 |
-| `capture_floor` | 当前码流允许的硬下限；整机限 CMA 时也不能再往下减 |
+| `capture_floor` | 当前码流所需 CAPTURE 槽位下限 |
 | `sample_count` | MP4 视频 sample 数，下标范围为 `[0, sample_count)` |
 | `max_au_size` | 本文件最大压缩 AU；`output_buffer_size` 必须不小于它 |
 | `frame_duration_us` | 第一段 `stts` 推出的名义帧间隔，仅供缓冲/慢解码阈值参考 |
@@ -85,16 +86,25 @@ V4L2 设备，也不申请 CMA。返回的 `info` 指针由 stream 持有，`clo
 
 `srgnvdec_stream_start()` 才打开硬件并申请 V4L2 buffer：
 
-- `capture_buffers` 应取 `[capture_floor, 32]`，默认用 `info.capture_buffers`；库不
-  自动钳位，低于 floor 可能在重排或参考帧占满后无槽可用。
+- `capture_buffers` 应取 `[capture_floor, 32]`，默认用 `info.capture_buffers`。低于
+  floor 时，`start` 返回 `SRGNVDEC_STREAM_LIMIT`。
 - `output_buffers` 是 cedrus 的压缩 OUTPUT 队列深度，范围 `[1, 4]`；它不是显示
   帧池数量。
 - `output_buffer_size >= info.max_au_size`，否则 start 直接失败。
 - `video_path` 与 `media_path` 必须同时给出或同时为空；同时为空时自动寻找 cedrus
   video/media 设备。
 - `slow_threshold_us` 仅控制慢解码日志，0 使用默认的 50 ms。
+- `prefetch_nand_startup` 默认为 false。ePass D1s 主程序只对本进程首次成功启动的文件播放启用它。
+  读完 sample 0 后，库按样本表预读最多 768 KiB 相邻数据，文件必须来自 UBIFS 或 ePass 的根 overlay。
+  预读分块为 64 KiB，读完后线程退出，跳转或关闭流时取消并等待线程结束。
 
-如果整机在 stream 之外还要预留显示、UI 或相机的 CMA，应用可下调
+在 D1s 上，`srgnvdec_d1s_estimate_dma_bytes()` 按当前 Cedrus 驱动的 4 KiB 页估算
+整组 NV12 图像、每幅图像的 MV 表、压缩 OUTPUT 池和解码工作区。H.264 的 MV 表
+按宏块数及 direct_8x8_inference_flag 计算，HEVC 按 SPS 的实际 CTB 数计算。
+最后一个缓冲区计数用于一次 G2D 翻转的输出池，直接显示时传 0。应用需为普通堆、
+内核及同期运行的显示功能单独预留空间。
+
+如果整机在 stream 之外还要预留显示、UI 或相机的内存，应用可下调
 `capture_buffers`，但不得低于 `capture_floor`。启用真旋转时，显示占用转移到 PP
 输出池；`srgnvdec_stream_attach_pp()` 的 `output_buffers` 是这张 PP 输出池的深度，
 和 start 配置中的同名字段不是一回事。
@@ -273,11 +283,15 @@ seek 时应用先暂停 playback、排空自己的帧队列、等显示端回流
 ### 容器范围
 
 内置 demuxer 面向普通、sample table 完整的 MP4 文件，只取第一个可用视频 track。
+打开时逐块核对样本的起止位置，要求整个媒体块落在同一个 `mdat` 数据区内。
+每条轨道给媒体区间目录、样本索引、PTS 排序临时空间和采样缓冲的峰值预算为
+4 MiB。Linux 能读到 `MemAvailable` 时还会为系统保留预计 4 MiB，取更小的预算。
+超限返回 `MP4_ERR_LIMIT`，视频会话将其映射为 `SRGNVDEC_STREAM_LIMIT`。
 完整解析 `stts`、`ctts` v0/v1，支持单个正常速率的 `elst` 加可选前导空 edit，
 不支持的复杂 edit 明确报错。`mp4_open_audio()` 读取首个音轨的 AAC-LC/ASC。
 逐 sample 保留 DTS/PTS，`duration_us` 是解码时长，`presentation_duration_us`
 按下一展示 PTS 和轨道终点计算；`vdec_frame.duration_us` 使用后者，编辑范围外为 0。
-目前不负责 fragmented MP4、网络流、字幕或转码。非 MP4 或外部
+渐进式 MP4 可以在打开轨道前用 `mp4_set_sample_guard` 注册进程级回调，音视频线程在每次 pread 前调用它。回调返回非零时按源读取失败处理。在所有解码线程结束后清除回调。调用方负责保证索引完整、下载和缓存回收。目前不负责 fragmented MP4、网络协议、字幕或转码。非 MP4 或外部
 实时 AU 来源应直接组合低层 `nalu`、parser/DPB 与 `vdec_v4l2` 接口。FFmpeg 后端
 继续留在应用侧。
 
@@ -289,7 +303,7 @@ tinyalsa；F1C/prestable 构建保持关闭，显式开启会在 CMake 配置时
 
 FAAD2 2.11.2 上游声明 GPL-2.0-or-later，可用于本项目 GPL-3.0-or-later 构建。
 上游与许可见 <https://github.com/knik0/faad2>；tinyalsa 使用 BSD-3-Clause。
-音频首版支持 MP4 AAC-LC、单/双声道、S16_LE，采样率沿用音轨；不包含重采样或
+音频支持 MP4 AAC-LC 及以 LC 为核心并由 FAAD2 识别的 SBR 扩展，单/双声道、S16_LE，采样率沿用解码输出；不包含重采样或
 声道混音。声卡不支持该格式、音轨不支持或音频运行失败时记录诊断并退回无声时钟。
 模拟通路/mixer 音量由板级配置负责，库不擅自修改全局 mixer。
 
@@ -312,7 +326,8 @@ srgnvdec_playback_close(playback);
 - 有声时按已提交 PCM 帧数减 `pcm_get_delay()` 计算真实播放位置，视频跟随该位置。
   音轨先结束则在最终音频位置接续单调时钟。
 - 等待每 5ms 检查取消；迟到帧返回 1 让调用方丢弃展示，保留必要视频参考解码。
-  持续解码不足时最多每 250ms 放行一帧，避免完全不更新画面。
+  连续迟到时，无声播放在距上次交帧满当前帧时长后放行；以音频为主时钟时沿用 250ms 间隔。
+  两种情况均按原 PTS 时间轴追赶。
 - PTS 不再递增视为循环，等待视频末帧和完整音轨结束后重启时间轴；单帧循环也适用。
   要重新定位应显式调用 `reset`，不能用隐式循环替代 seek。
 - 暂停丢弃声卡队列，恢复从冻结位置预滚 AAC 解码并裁剪 PCM；负 PTS priming、
@@ -372,9 +387,14 @@ H.264 与 H.265 的参考帧管理机制相互独立：
 
 已知限制（两个 codec 均适用）：
 
-- 仅支持单 slice/帧，多 slice 码流会被拒绝。
-- H.265 仅支持 8bit 且 `scaling_list_enabled_flag = 0`，不满足时在 open 前
-  显式报错。
+- MP4 每个视频样本须含一幅完整图像。当前实现每幅图像支持一个切片，首个样本
+  或 seek 后的起播点须可独立解码。码流内更改几何或 DPB 预算需要新会话。
+- H.264 支持逐行 8-bit 4:2:0 Baseline、Main 和 High 的 I/P/B 切片。
+  HEVC 支持 8-bit 4:2:0 基础语法，允许 WPP 或 tile。自定义 HEVC scaling list、
+  左侧或顶部裁切、多层扩展及多切片超出当前播放路径的能力。
+- `SRGNVDEC_STREAM_UNSUPPORTED` 表示素材特性超出支持范围，
+  `SRGNVDEC_STREAM_LIMIT` 表示资源超过预算。长度前缀、参数集或切片头损坏会返回
+  解析错误。宏块和 CTU 的熵编码数据由硬件解码，驱动通过 V4L2 报告的错误会终止播放。
 - 显示走借帧模型：高层调用 `srgnvdec_stream_attach_pp()` 声明一次变换(identity
   也要，零成本)，之后用 `srgnvdec_stream_frame_acquire(dpb_slot)` 借可显示帧、
   离屏后用 `srgnvdec_stream_frame_release()` 归还。低层对应接口为
