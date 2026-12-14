@@ -71,6 +71,8 @@ int main(int argc, char **argv)
 	pthread_join(thread, NULL);
 	assert(w.result == 0);
 	assert(srgnvdec_playback_position(p) >= 100000);
+	sleep_ms(60);
+	assert(srgnvdec_playback_wait(p, 110000, 10000, NULL, NULL) == 1);
 	srgnvdec_playback_pause(p, true);
 	pos = srgnvdec_playback_position(p);
 	sleep_ms(50);

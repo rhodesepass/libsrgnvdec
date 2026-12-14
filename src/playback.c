@@ -294,12 +294,16 @@ int srgnvdec_playback_wait(struct srgnvdec_playback *p,
 			pos = position_locked(p, now, &ready);
 		}
 		if (ready && !p->clock.paused && !loop && pos >= pts_us) {
-			int drop = pts_us + duration_us <= 0 ||
-				(pos - pts_us >= duration_us && p->last_shown_mono &&
-				 now - p->last_shown_mono < 250000);
+			/* 有声时优先赶上声卡；无声时按帧长交付，避免持续迟到
+			 * 把 60 fps 视频限成每 250 ms 才显示一帧。 */
+			int64_t show_interval = audio_ended ? duration_us : 250000;
+			int64_t end = pts_us + duration_us;
+			int drop = end <= 0 ||
+				(pos >= end && p->last_shown_mono &&
+				 now - p->last_shown_mono < show_interval);
 			p->last_valid = true;
 			p->last_pts = pts_us;
-			p->last_end = pts_us + duration_us;
+			p->last_end = end;
 			if (!drop)
 				p->last_shown_mono = now;
 			pthread_mutex_unlock(&p->lock);

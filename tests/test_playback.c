@@ -81,10 +81,17 @@ int main(void)
 	sleep_us(10000);
 	assert(srgnvdec_playback_position(p) >= pos + 9000);
 
-	srgnvdec_playback_reset(p, 0);
-	assert(srgnvdec_playback_wait(p, 0, 10000, NULL, NULL) == 0);
-	sleep_us(50000);
-	assert(srgnvdec_playback_wait(p, 10000, 10000, NULL, NULL) == 1);
+	/* 用 seek 制造固定积压。即使连续取到的帧都已过期，无声画面也应
+	 * 按素材帧长取得展示机会；刚交帧时则可连续丢帧追赶原时间轴。 */
+	srgnvdec_playback_reset(p, 1000000);
+	assert(srgnvdec_playback_wait(p, 0, 16667, NULL, NULL) == 0);
+	assert(srgnvdec_playback_wait(p, 16667, 16667, NULL, NULL) == 1);
+	assert(srgnvdec_playback_wait(p, 33334, 0, NULL, NULL) == 1);
+	for (int i = 2; i < 6; i++) {
+		sleep_us(24000);
+		assert(srgnvdec_playback_wait(p, i * 16667, 16667, NULL, NULL) == 0);
+	}
+	assert(srgnvdec_playback_position(p) >= 1090000);
 	deadline = now_us() + 20000;
 	before = now_us();
 	assert(srgnvdec_playback_wait(p, 10000000, 10000, cancel, &deadline) == -1);

@@ -227,8 +227,9 @@ static int play(struct srgn_audio *a, unsigned int generation, int64_t start_us)
 		if (!info.samples)
 			continue;
 		if (!samples || info.channels != a->channels ||
-		    info.samplerate != a->rate || info.object_type != LC ||
-		    info.sbr != NO_SBR || info.samples % a->channels)
+		    info.samplerate != a->rate ||
+		    (info.object_type != LC && info.object_type != HE_AAC) ||
+		    info.samples % a->channels)
 			return -ENOTSUP;
 		frames = info.samples / a->channels;
 		if (frames > UINT_MAX)
@@ -323,7 +324,7 @@ struct srgn_audio *srgn_audio_open(const char *path, unsigned int card,
 	memset(&asc, 0, sizeof(asc));
 	if (NeAACDecAudioSpecificConfig(a->demux.extradata,
 				     a->demux.extradata_size, &asc) < 0 ||
-	    asc.objectTypeIndex != LC || asc.sbr_present_flag == 1) {
+	    (asc.objectTypeIndex != LC && asc.objectTypeIndex != HE_AAC)) {
 		rc = -ENOTSUP;
 		goto fail;
 	}
