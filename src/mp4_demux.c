@@ -223,6 +223,19 @@ static int descriptor(const uint8_t **p, const uint8_t *end,
 	return -1;
 }
 
+static unsigned int asc_bits(const uint8_t *buf, size_t len,
+			     unsigned int *bit, unsigned int count)
+{
+	unsigned int v = 0;
+	if (*bit + count > len * 8)
+		return UINT_MAX;
+	while (count--) {
+		unsigned int pos = (*bit)++;
+		v = (v << 1) | ((buf[pos >> 3] >> (7 - (pos & 7))) & 1);
+	}
+	return v;
+}
+
 static int parse_audio_stsd(struct mp4_demux *m, const uint8_t *data,
 			    uint64_t size)
 {
@@ -231,7 +244,7 @@ static int parse_audio_stsd(struct mp4_demux *m, const uint8_t *data,
 	const uint8_t *entry, *esds, *p, *body, *end;
 	uint64_t esds_size;
 	size_t n;
-	unsigned int flags, rate, channels;
+	unsigned int flags, aot, rate, channels, bit = 0;
 	uint32_t entry_size;
 	if (size < 44 || rd_u32(data + 4) != 1)
 		return -1;
@@ -267,14 +280,27 @@ static int parse_audio_stsd(struct mp4_demux *m, const uint8_t *data,
 		return -1;
 	p = body + 13;
 	if (descriptor(&p, body + n, 5, &body, &n) || n < 2 ||
-	    n > MP4_MAX_EXTRADATA || (body[0] >> 3) != 2)
+	    n > MP4_MAX_EXTRADATA)
 		return -1;
-	rate = ((body[0] & 7) << 1) | (body[1] >> 7);
-	channels = (body[1] >> 3) & 15;
-	/* Restrict to the common 1024-sample AAC-LC configuration. */
+	aot = asc_bits(body, n, &bit, 5);
+	rate = asc_bits(body, n, &bit, 4);
+	channels = asc_bits(body, n, &bit, 4);
 	if (rate >= sizeof(rates) / sizeof(rates[0]) || channels < 1 ||
-	    channels > 2 || (body[1] & 7))
+	    channels > 2)
 		return -1;
+	if (aot == 5 || aot == 29) {
+		/* HE-AAC v1 (SBR) / v2 (SBR+PS) wrapping 1024-sample AAC-LC. */
+		unsigned int ext_rate = asc_bits(body, n, &bit, 4);
+		unsigned int base_aot = asc_bits(body, n, &bit, 5);
+		if (ext_rate >= sizeof(rates) / sizeof(rates[0]) ||
+		    base_aot != 2 || asc_bits(body, n, &bit, 3) != 0)
+			return -1;
+		rate = ext_rate;
+		if (aot == 29)
+			channels = 2;
+	} else if (aot != 2 || asc_bits(body, n, &bit, 3) != 0) {
+		return -1;
+	}
 	m->codec = MP4_CODEC_AAC;
 	m->sample_rate = rates[rate];
 	m->channels = channels;
