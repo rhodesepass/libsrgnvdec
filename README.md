@@ -291,7 +291,7 @@ seek 时应用先暂停 playback、排空自己的帧队列、等显示端回流
 不支持的复杂 edit 明确报错。`mp4_open_audio()` 读取首个音轨的 AAC-LC/ASC。
 逐 sample 保留 DTS/PTS，`duration_us` 是解码时长，`presentation_duration_us`
 按下一展示 PTS 和轨道终点计算；`vdec_frame.duration_us` 使用后者，编辑范围外为 0。
-渐进式 MP4 可以在打开轨道前用 `mp4_set_sample_guard` 注册进程级回调，音视频线程在每次 pread 前调用它。回调返回非零时按源读取失败处理。在所有解码线程结束后清除回调。调用方负责保证索引完整、下载和缓存回收。目前不负责 fragmented MP4、网络协议、字幕或转码。非 MP4 或外部
+渐进式 MP4 可以在打开轨道前用 `mp4_set_sample_guard` 注册进程级回调，音视频线程在每次 pread 前调用它。回调返回非零时按源读取失败处理。在所有解码线程结束后清除回调。调用方负责保证索引完整、下载和缓存回收。普通文件超过 2 MiB 且未注册 `mp4_set_sample_guard` 时，顺序读取保留最近 1 MiB 热窗口并按 512 KiB 步长、256 KiB 对齐边界对更早区间执行 `POSIX_FADV_DONTNEED`，避免长视频页缓存挤占小内存设备的匿名堆或截断内核预读大 folio，同时为同文件交错音轨与循环回绕收尾留出共享缓存余量。目前不负责 fragmented MP4、网络协议、字幕或转码。非 MP4 或外部
 实时 AU 来源应直接组合低层 `nalu`、parser/DPB 与 `vdec_v4l2` 接口。FFmpeg 后端
 继续留在应用侧。
 

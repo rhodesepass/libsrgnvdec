@@ -72,6 +72,9 @@ struct mp4_demux {
 	uint32_t frame_duration_us;
 	uint32_t max_sample_size;
 	uint32_t stts_delta;	/* internal (media timescale units) */
+	bool evict_cache;
+	uint64_t cache_window_start;
+	uint64_t cache_window_end;
 };
 
 int mp4_open(struct mp4_demux *m, const char *path);

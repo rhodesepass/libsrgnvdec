@@ -2,6 +2,10 @@
  * Minimal ISO-BMFF (MP4) demuxer. See mp4_demux.h.
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "mp4_demux.h"
 
 #include <fcntl.h>
@@ -25,6 +29,73 @@
 #ifndef MP4_TRACK_BUDGET
 #define MP4_TRACK_BUDGET      (4u * 1024 * 1024)
 #endif
+
+/* 短循环素材留在页缓存中免除重复读闪存；大文件顺序播放只保留最近 1 MiB 热窗口，
+ * 既防止长视频页缓存把小内存设备的匿名堆挤进 zram，也为同文件双 fd 交错读取的
+ * 落后音轨和回绕收尾留出共享页余量。淘汰边界按 256 KiB 对齐，避免截断内核预读的
+ * 大尺寸 folio（POSIX_FADV_DONTNEED 会跳过跨边界的部分 folio）。渐进式
+ * sample_guard 流由外部自行回收。 */
+#define MP4_CACHE_ALIGN_BYTES    (256ULL * 1024)
+#define MP4_CACHE_EVICT_MIN_FILE (2ULL * 1024 * 1024)
+#define MP4_CACHE_KEEP_BYTES     (1ULL * 1024 * 1024)
+#define MP4_CACHE_EVICT_STEP     (512ULL * 1024)
+#define MP4_CACHE_MAX_GAP        (MP4_CACHE_KEEP_BYTES + MP4_CACHE_EVICT_STEP)
+
+static mp4_sample_guard sample_guard;
+
+static void mp4_drop_cache_range(int fd, uint64_t start, uint64_t end)
+{
+#if defined(POSIX_FADV_DONTNEED)
+	if (fd >= 0 && end > start && end <= (uint64_t)PTRDIFF_MAX)
+		(void)posix_fadvise(fd, (off_t)start, (off_t)(end - start),
+				    POSIX_FADV_DONTNEED);
+#else
+	(void)fd;
+	(void)start;
+	(void)end;
+#endif
+}
+
+static void mp4_evict_behind(struct mp4_demux *m, uint64_t trigger_span)
+{
+	if (m->cache_window_end <= m->cache_window_start ||
+	    m->cache_window_end - m->cache_window_start < trigger_span ||
+	    m->cache_window_end <= MP4_CACHE_KEEP_BYTES)
+		return;
+	uint64_t cutoff = (m->cache_window_end - MP4_CACHE_KEEP_BYTES) &
+			  ~(MP4_CACHE_ALIGN_BYTES - 1);
+	if (cutoff <= m->cache_window_start)
+		return;
+	mp4_drop_cache_range(m->fd, m->cache_window_start, cutoff);
+	m->cache_window_start = cutoff;
+}
+
+static void mp4_track_sample_cache(struct mp4_demux *m,
+				   const struct mp4_sample *s)
+{
+	if (!m->evict_cache || sample_guard || !s->size ||
+	    s->offset > (uint64_t)PTRDIFF_MAX ||
+	    (uint64_t)PTRDIFF_MAX - s->offset < s->size)
+		return;
+
+	uint64_t sample_start = s->offset & ~(MP4_CACHE_ALIGN_BYTES - 1);
+	uint64_t sample_end = s->offset + s->size;
+
+	if (!m->cache_window_end) {
+		m->cache_window_start = sample_start;
+		m->cache_window_end = sample_end;
+	} else if (s->offset >= m->cache_window_start &&
+		   (s->offset <= m->cache_window_end ||
+		    s->offset - m->cache_window_end <= MP4_CACHE_MAX_GAP)) {
+		if (sample_end > m->cache_window_end)
+			m->cache_window_end = sample_end;
+	} else {
+		mp4_evict_behind(m, MP4_CACHE_KEEP_BYTES);
+		m->cache_window_start = sample_start;
+		m->cache_window_end = sample_end;
+	}
+	mp4_evict_behind(m, MP4_CACHE_KEEP_BYTES + MP4_CACHE_EVICT_STEP);
+}
 
 static uint32_t rd_u16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
 static uint32_t rd_u32(const uint8_t *p)
@@ -902,6 +973,7 @@ static int open_track(struct mp4_demux *m, const char *path, bool audio)
 
 	munmap((void *)m->map, m->map_size);
 	free(layout.ranges);
+	m->evict_cache = m->map_size > MP4_CACHE_EVICT_MIN_FILE;
 	m->map = NULL;
 	m->map_size = 0;
 	return 0;
@@ -924,6 +996,8 @@ int mp4_open_audio(struct mp4_demux *m, const char *path)
 
 void mp4_close(struct mp4_demux *m)
 {
+	if (m->evict_cache && !sample_guard)
+		mp4_evict_behind(m, MP4_CACHE_KEEP_BYTES);
 	if (m->samples)
 		free(m->samples);
 	if (m->map)
@@ -938,8 +1012,6 @@ void mp4_close(struct mp4_demux *m)
 	memset(m, 0, sizeof(*m));
 	m->fd = -1;
 }
-
-static mp4_sample_guard sample_guard;
 
 void mp4_set_sample_guard(mp4_sample_guard guard)
 {
@@ -963,6 +1035,7 @@ int mp4_read_sample(struct mp4_demux *m, unsigned int index,
 	n = pread(m->fd, m->sample_buf, s->size, (off_t)s->offset);
 	if (n < 0 || (uint32_t)n != s->size)
 		return MP4_ERR_IO;	/* short read / EIO: card gone, stop */
+	mp4_track_sample_cache(m, s);
 
 	if (data)
 		*data = m->sample_buf;
